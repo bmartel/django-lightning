@@ -42,6 +42,14 @@ updates:
     directory: "/"
     schedule:
       interval: "weekly"
+    ignore:
+      # A new Python feature release (3.x -> 3.y) changes the interpreter the
+      # application runs on. Move to one deliberately, together with the Python
+      # version CI tests against; patch releases still update automatically.
+      - dependency-name: "python"
+        update-types:
+          - "version-update:semver-major"
+          - "version-update:semver-minor"
 
   - package-ecosystem: "docker-compose"
     directory: "/"

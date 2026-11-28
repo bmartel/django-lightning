@@ -4,6 +4,7 @@
 #
 # Point `newName` at your registry and pin `newTag` to an immutable tag, or use
 # `digest:` instead. The release workflow publishes ghcr.io/<owner>/<repo>:<version>.
+# The manifests carry the same tag so they are complete when read on their own.
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
 

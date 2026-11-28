@@ -13,7 +13,7 @@ metadata:
 
 The project's multi-stage `Dockerfile` defines three targets:
 
-1. **`builder`**: Uses a digest-pinned `python:3.13-slim-trixie` image, copies `uv` and a pinned Rust toolchain, and runs `uv sync --frozen --no-dev --extra starter --no-editable` to install production dependencies and compile the `django_lightning._native` extension into `/app/.venv`. It then copies the compiled extension next to the package sources in `/app/django_lightning` so the runtime stage can take one complete package.
+1. **`builder`**: Uses a digest-pinned `python:3.x-slim-trixie` image, copies `uv` and a pinned Rust toolchain, and runs `uv sync --frozen --no-dev --extra starter --no-editable` to install production dependencies and compile the `django_lightning._native` extension into `/app/.venv`. It then copies the compiled extension next to the package sources in `/app/django_lightning` so the runtime stage can take one complete package.
 2. **`dev`** (`target: dev`): Copies `app/`, `config/`, and `manage.py`, runs `uv sync --frozen` (including `pytest`, `ruff`, `mypy`, `maturin`), and runs `uv run --no-sync manage.py runbolt --host 0.0.0.0 --port 8000 --dev`.
 3. **`runner`** (`target: runner`): Hardened production image on the same pinned Python base:
    - Applies pending Debian security updates, creates fixed numeric UID/GID `10001:10001` (`app`), removes `pip`, and omits `uv` and build toolchains.

@@ -149,7 +149,7 @@ audit:
     rm -f /tmp/requirements.audit.txt
     docker run --rm -i -v "${PWD}/.hadolint.yaml:/.hadolint.yaml:ro" hadolint/hadolint:latest < Dockerfile
     docker run --rm -v "${PWD}:/repo:ro" -w /repo zricethezav/gitleaks:v8.30.1 dir . --config .gitleaks.toml --no-banner
-    docker run --rm -v "${PWD}:/work:ro" -w /work aquasec/trivy:latest config /work --skip-dirs .venv,.git,k8s/examples --ignorefile .trivyignore.yaml --exit-code 1
+    docker run --rm -v "${PWD}:/work:ro" -w /work aquasec/trivy:latest config . --skip-dirs .venv,.git,k8s/examples --exit-code 1
     actionlint
     uvx zizmor --min-severity low .github/workflows
     just k8s-validate

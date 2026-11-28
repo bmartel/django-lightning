@@ -7,12 +7,12 @@ license = "MIT"
 requires-python = ">=3.12"
 classifiers = [
     "Framework :: Django",
-    "Framework :: Django :: 6.0",
     "Framework :: Django :: 6.1",
     "Programming Language :: Python :: 3 :: Only",
     "Programming Language :: Python :: 3.12",
     "Programming Language :: Python :: 3.13",
     "Programming Language :: Python :: 3.14",
+    "Programming Language :: Python :: 3.15",
     "Programming Language :: Rust",
     "Typing :: Typed",
 ]
@@ -167,10 +167,18 @@ version_variables = [
     "rust_core/crates/rust_core_pyo3/Cargo.toml:version",
     "k8s/components/image/kustomization.yaml:newTag",
 ]
-# The lockfiles record the same versions for the project's own packages; refresh
-# those entries and commit them with the release, or every locked build breaks.
+# The lockfiles record the same versions for the project's own packages, and the
+# Kubernetes manifests carry the image tag; refresh both and commit them with the
+# release, or locked builds break and manifests point at the previous image.
 build_command = "python scripts/sync-lock-versions.py"
-assets = ["uv.lock", "cli/Cargo.lock", "rust_core/Cargo.lock"]
+assets = [
+    "uv.lock",
+    "cli/Cargo.lock",
+    "rust_core/Cargo.lock",
+    "k8s/deployment.yaml",
+    "k8s/deployment-worker.yaml",
+    "k8s/migrate/job-migration.yaml",
+]
 branch = "main"
 upload_to_pypi = false
 upload_to_release = true
