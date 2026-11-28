@@ -10,4 +10,4 @@ kind: Component
 images:
   - name: ghcr.io/bmartel/django-lightning
     newName: ghcr.io/bmartel/django-lightning
-    newTag: "1.5.0"
+    newTag: "1.6.0"
