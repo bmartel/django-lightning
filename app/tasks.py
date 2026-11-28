@@ -1,114 +1,55 @@
-"""High-Performance Async Background Tasks & Worker Queue powered by SAQ and Redis.
+"""Background jobs and the SAQ worker configuration.
 
-Key Performance Architecture:
-- ⚡ 10,000+ jobs/sec throughput per worker process using Python asyncio + Redis.
-- 💾 Tiny RAM Footprint (~30MB vs Celery's 500MB - 1GB+ per process).
-- 🔄 100% Async Native: Integration with Django 5.x async ORM (await Model.objects.afirst()).
-- ⏱ Automatic retries (with optional exponential backoff), progress tracking, and cron scheduling.
+Run a worker with ``python -m saq app.tasks.settings`` (``just worker``).
+
+SAQ is an asyncio job queue on Redis: jobs are plain ``async def`` functions that
+can use the async ORM directly. Jobs get at-least-once delivery, so make them
+idempotent; pass ``retries``/``retry_backoff``/``timeout`` to ``queue.enqueue``
+for work that calls flaky external services.
 """
 
-import os
-
-from django.conf import settings as django_settings
 from saq import CronJob, Queue
 
-# Initialize SAQ Queue using Redis connection string
-REDIS_URL = (
-    os.getenv("REDIS_URL")
-    or getattr(django_settings, "REDIS_URL", None)
-    or "redis://localhost:6379/0"
-)
-queue = Queue.from_url(REDIS_URL, name="lightning_jobs")
+from django_lightning.worker import setup_django, worker_settings
+
+# The `saq` command imports this module directly, before Django is configured.
+setup_django("config.settings")
+
+from django.conf import settings as django_settings  # noqa: E402
+
+queue = Queue.from_url(django_settings.REDIS_URL, name="lightning_jobs")
 
 
-async def send_welcome_email(ctx, user_id: int):
-    """Async background task to process and send welcome notifications."""
+async def send_welcome_email(ctx, *, user_id: int):
+    """Example job: look up a user and deliver a welcome notification."""
     from app.models import User
 
-    user = await User.objects.filter(id=user_id).afirst()
+    user = await User.objects.filter(id=user_id, is_active=True).only("id", "email").afirst()
     if not user:
-        return {"status": "error", "message": f"User {user_id} not found"}
+        return {"status": "skipped", "message": f"User {user_id} not found or inactive"}
 
-    # Perform async operation (e.g. email, webhook dispatch, LLM call)
+    # Deliver here (email provider, webhook, ...). Keep it idempotent: the job may
+    # run more than once if a worker dies mid-delivery.
     return {"status": "success", "user_id": user.id, "email": user.email}
 
 
 async def cleanup_expired_sessions(ctx):
-    """Cron task executing periodically to clean up expired sessions/tokens."""
-    return {"status": "cleaned"}
+    """Cron job: delete expired rows from the database session store."""
+    from django.contrib.sessions.models import Session
+    from django.utils import timezone
+
+    deleted, _ = await Session.objects.filter(expire_date__lt=timezone.now()).adelete()
+    return {"status": "cleaned", "deleted": deleted}
 
 
-async def run_async_migration_task(ctx, migration_name: str, batch_size: int | None = None):
-    """SAQ background task to execute a registered async data migration."""
-    from app.async_migrations.base import (
-        discover_async_migrations,
-        get_registered_async_migrations,
-    )
+# Jobs the developer MCP tool `enqueue_job` may trigger (DEBUG only).
+MCP_ENQUEUEABLE_JOBS = ("send_welcome_email", "cleanup_expired_sessions")
 
-    discover_async_migrations()
-    registered = get_registered_async_migrations()
-
-    # Code Readiness Guard: Defer cleanly if worker is running an older code version
-    if migration_name not in registered:
-        return {
-            "status": "deferred",
-            "message": (
-                f"Worker process is running older code version. "
-                f"Migration '{migration_name}' not loaded yet. Postponing until rollout completes."
-            ),
-        }
-
-    migration_cls = registered[migration_name]
-    instance = migration_cls()
-    result = await instance.run(override_batch_size=batch_size)
-    return {
-        "status": result.status,
-        "name": result.name,
-        "processed_count": result.processed_count,
-        "total_count": result.total_count,
-        "error_message": result.error_message,
-    }
-
-
-async def process_pending_async_migrations(ctx):
-    """SAQ cron job executing periodically to process pending or deferred async migrations."""
-    from app.async_migrations.base import (
-        discover_async_migrations,
-        get_registered_async_migrations,
-    )
-    from app.models import AsyncMigration
-
-    discover_async_migrations()
-    registered = get_registered_async_migrations()
-    results = []
-
-    pending_records = AsyncMigration.objects.filter(
-        status__in=[AsyncMigration.STATUS_PENDING, AsyncMigration.STATUS_DEFERRED]
-    )
-    async for record in pending_records:
-        if record.name in registered:
-            instance = registered[record.name]()
-            res = await instance.run()
-            results.append({"name": record.name, "status": res.status})
-
-    return {"processed_count": len(results), "results": results}
-
-
-# SAQ Worker Runner Configuration
-settings = {
-    "queue": queue,
-    "functions": [
-        send_welcome_email,
-        run_async_migration_task,
-        process_pending_async_migrations,
-    ],
-    "cron": [
-        # Retry transient failures (Redis/DB blips). For exponential backoff on ad-hoc
-        # jobs, pass retries/retry_backoff to queue.enqueue(...) at enqueue time.
-        CronJob(cleanup_expired_sessions, cron="0 * * * *", retries=3),  # Runs hourly
-        CronJob(
-            process_pending_async_migrations, cron="*/5 * * * *", retries=3
-        ),  # Runs every 5 minutes
-    ],
-    "concurrency": 100,  # 100 concurrent async jobs in a single worker process
-}
+settings = worker_settings(
+    queue,
+    functions=[send_welcome_email, cleanup_expired_sessions],
+    cron_jobs=[CronJob(cleanup_expired_sessions, cron="17 * * * *", timeout=120, retries=3)],
+    # Each running job that touches the ORM needs a database connection, so keep
+    # this in line with DB_POOL_MAX_SIZE.
+    concurrency=django_settings.WORKER_CONCURRENCY,
+)

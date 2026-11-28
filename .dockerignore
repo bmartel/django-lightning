@@ -1,28 +1,32 @@
-.git
-.gitignore
-.agents
-.venv
-venv/
-__pycache__
-*.pyc
-*.pyo
-*.pyd
-.pytest_cache
-.ruff_cache
-.coverage
-htmlcov
-scratch
-.DS_Store
-*.log
-# Secrets and local state must never be baked into an image layer
-.env
-.env.*
-*.env
-db.sqlite3
-db.sqlite3-journal
-media/
-staticfiles/
-docker-compose*.yml
-k8s/
-fly.toml
-AGENTS.md
+# Allowlist: nothing enters the build context unless it is named below. This keeps
+# secrets (.env, local databases, dev keys), VCS data and local tooling state out
+# of image layers by default, including files that do not exist yet.
+*
+
+# Dependency manifests and metadata the build reads.
+!pyproject.toml
+!uv.lock
+!README.md
+
+# Application code.
+!manage.py
+!app/
+!config/
+!django_lightning/
+# >>> rust
+!rust_core/
+# <<< rust
+
+# Never ship, even from inside the allowed directories:
+**/__pycache__
+**/*.py[cod]
+# Locally built extension modules target the host OS, not the image.
+**/*.so
+**/*.pyd
+**/*.dylib
+rust_core/target
+app/tests
+**/.env
+**/.env.*
+**/*.sqlite3*
+**/.dev-secret-key

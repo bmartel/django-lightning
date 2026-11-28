@@ -1,6 +1,11 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 
+namespace: django-lightning-dev
+
 resources:
+  - namespace.yaml
+  - serviceaccount.yaml
+  - networkpolicy.yaml
   - dev-deployment.yaml
   - dev-ingress.yaml

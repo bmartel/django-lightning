@@ -1,0 +1,27 @@
+# Ingress Option A (RECOMMENDED): Kubernetes Gateway API HTTPRoute.
+# Preferred over networking.k8s.io/v1 Ingress for new clusters (especially as
+# the upstream community ingress-nginx controller is retired).
+#
+# Requires Gateway API CRDs and a Gateway controller (e.g. Cilium, Envoy Gateway,
+# Istio, or Traefik) providing a Gateway named `django-lightning-gateway`.
+apiVersion: gateway.networking.k8s.io/v1
+kind: HTTPRoute
+metadata:
+  name: django-lightning-route
+  namespace: django-lightning
+  labels:
+    app: django-lightning
+spec:
+  parentRefs:
+    - name: django-lightning-gateway
+      sectionName: https
+  hostnames:
+    - api.example.com
+  rules:
+    - matches:
+        - path:
+            type: PathPrefix
+            value: /
+      backendRefs:
+        - name: django-lightning-service
+          port: 80

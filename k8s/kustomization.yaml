@@ -1,0 +1,34 @@
+# Production Kustomize entrypoint.
+#
+# First deployment:
+#   1. kubectl apply -k k8s/bootstrap          # namespace, service accounts, config
+#   2. Create the secret (see k8s/examples/secret.example.yaml).
+#   3. Run migrations and wait for them (`just k8s-migrate`):
+#        kubectl -n django-lightning delete job django-lightning-migrate --ignore-not-found
+#        kubectl apply -k k8s/migrate
+#        kubectl -n django-lightning wait --for=condition=complete --timeout=300s \
+#          job/django-lightning-migrate
+#   4. kubectl apply -k k8s                    # workloads, service, policies, exposure
+#
+# Every later release: set the new image in k8s/components/image, then repeat
+# steps 3 and 4.
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: django-lightning
+
+resources:
+  - bootstrap
+  - deployment.yaml
+  - deployment-worker.yaml
+  - service.yaml
+  - pdb.yaml
+  - hpa.yaml
+  - networkpolicy.yaml
+  # Pick ONE exposure option below (standard Ingress by default; swap to
+  # httproute.yaml for Gateway API or caddy-ingress.yaml for standalone Caddy):
+  - ingress.yaml
+
+# The image is set once, in k8s/components/image, and shared with k8s/migrate.
+components:
+  - components/image

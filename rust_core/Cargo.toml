@@ -1,13 +1,57 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 members = [
     "crates/rust_core_pyo3",
     "crates/db_engine",
     "crates/core_utils",
+    "crates/app_models",
 ]
+
+[workspace.package]
+edition = "2024"
+rust-version = "1.94"
+license = "MIT"
+# >>> template-only
+repository = "https://github.com/bmartel/django-lightning"
+# <<< template-only
+
+[workspace.dependencies]
+pyo3 = { version = "0.30", features = ["abi3-py312"] }
+pyo3-async-runtimes = { version = "0.30", features = ["tokio-runtime"] }
+tokio = { version = "1.54", features = ["rt-multi-thread", "time", "sync"] }
+sqlx = { version = "0.9.1", default-features = false, features = [
+    "runtime-tokio",
+    "tls-rustls-ring-webpki",
+    "postgres",
+    "sqlite",
+] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+itoa = "1.0"
+ryu = "1.0"
+base64 = "0.23"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "warn"
 
 [profile.release]
 opt-level = 3
 lto = "fat"
 codegen-units = 1
 strip = "symbols"
+# Panics unwind (the default): the bindings contain them and report an error, so
+# a bug in the engine can fail one request but never abort the server process.
+
+# Fast local iteration: `maturin develop --profile dev-opt` builds in a fraction
+# of the release time (thin LTO, parallel codegen) with most of the speed.
+[profile.dev-opt]
+inherits = "release"
+lto = "thin"
+codegen-units = 16

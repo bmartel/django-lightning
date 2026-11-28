@@ -1,0 +1,9 @@
+# Findings in git history that were reviewed and are not credentials. Each line
+# is a gitleaks fingerprint (commit:file:rule:line).
+
+# Test input: a deliberately invalid API key ("invalid_key_123").
+2eb598a28b9cce304d6dc1be90fc46d1f9c9b6a8:app/tests/test_api_key.py:generic-api-key:34
+# Throwaway key for the CI test job ("ci-secret-key-12345"); never used outside CI.
+f50bfd15cc3c10652a1a268dfb6daf0e2bbf8c1a:.github/workflows/ci.yml:generic-api-key:62
+# Placeholder in the old example manifest ("prod-secret-key-must-be-replaced-...").
+f50bfd15cc3c10652a1a268dfb6daf0e2bbf8c1a:k8s/secret.yaml:generic-api-key:7

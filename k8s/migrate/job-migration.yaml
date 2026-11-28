@@ -1,0 +1,69 @@
+# Pre-rollout schema migration Job. Apply it through its overlay so it runs the
+# same image as the deployments. A Job's pod template is immutable, so remove the
+# previous run first (finished Jobs are also cleaned up after 10 minutes):
+#
+#   kubectl -n django-lightning delete job django-lightning-migrate --ignore-not-found
+#   kubectl apply -k k8s/migrate
+#   kubectl -n django-lightning wait --for=condition=complete --timeout=300s job/django-lightning-migrate
+#
+# It needs the namespace, service account, ConfigMap and Secret to exist already
+# (`kubectl apply -k k8s/bootstrap`, then create the secret).
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: django-lightning-migrate
+  namespace: django-lightning
+  labels:
+    app: django-lightning
+    component: migration
+spec:
+  ttlSecondsAfterFinished: 600
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        app: django-lightning
+        component: migration
+    spec:
+      serviceAccountName: django-lightning-migrate
+      automountServiceAccountToken: false
+      restartPolicy: OnFailure
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: schema-migrate
+          # Tag is replaced by k8s/components/image.
+          image: ghcr.io/bmartel/django-lightning
+          imagePullPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          command: ["python", "manage.py", "migrate", "--noinput"]
+          envFrom:
+            - configMapRef:
+                name: django-lightning-config
+            - secretRef:
+                name: django-lightning-secret
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          volumeMounts:
+            - mountPath: /tmp
+              name: tmp-volume
+      volumes:
+        - name: tmp-volume
+          emptyDir:
+            sizeLimit: 64Mi

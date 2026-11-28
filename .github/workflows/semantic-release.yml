@@ -9,19 +9,21 @@ concurrency:
   group: semantic-release-${{ github.ref }}
   cancel-in-progress: false
 
-permissions:
-  contents: write
-  pull-requests: write
+permissions: {}
 
 jobs:
   release:
     name: Semantic Release
     runs-on: ubuntu-latest
     if: github.repository == 'bmartel/django-lightning'
+    permissions:
+      contents: write
+      pull-requests: write
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+          persist-credentials: false
           token: ${{ secrets.ADMIN_PAT }}
 
       - name: Rebase with remote main
@@ -32,6 +34,6 @@ jobs:
           git rebase origin/main
 
       - name: Python Semantic Release
-        uses: python-semantic-release/python-semantic-release@v10.7.0
+        uses: python-semantic-release/python-semantic-release@b700dbeb1f431a0fcc30a79f3f0869407fe07278 # v10.7.0
         with:
           github_token: ${{ secrets.ADMIN_PAT }}

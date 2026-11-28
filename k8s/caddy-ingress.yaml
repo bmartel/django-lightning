@@ -1,27 +1,63 @@
+# Ingress Option C: Standalone Caddy LoadBalancer with automatic ACME TLS.
+# Uses high unprivileged ports (8080/8443) so Caddy runs non-root with zero Linux
+# capabilities, and a single Recreate replica so the ReadWriteOnce ACME PVC
+# detaches cleanly across nodes.
 apiVersion: v1
 kind: ConfigMap
 metadata:
   name: caddy-config
+  namespace: django-lightning
 data:
   Caddyfile: |
     {
       email admin@example.com
+      admin off
+      http_port 8080
+      https_port 8443
+
+      servers {
+        # No `trusted_proxies`: this Caddy is the edge, so X-Forwarded-* sent by a
+        # client is discarded and replaced with the real peer address. Add the CIDR
+        # of a load balancer here only if one terminates connections in front.
+        timeouts {
+          read_body 30s
+          read_header 10s
+          write 120s
+          idle 120s
+        }
+      }
+    }
+
+    http://:8081 {
+      handle /proxy-health {
+        respond "OK" 200
+      }
+      respond 404
     }
 
     {$DOMAIN:api.example.com} {
       header {
-        Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+        # HSTS is set by the application (SECURE_HSTS_SECONDS / SECURE_HSTS_PRELOAD),
+        # so there is one policy and it can be rolled out gradually.
         X-Content-Type-Options "nosniff"
         X-Frame-Options "DENY"
         Referrer-Policy "strict-origin-when-cross-origin"
+        Permissions-Policy "camera=(), microphone=(), geolocation=()"
+        -Server
       }
+
       encode zstd gzip
+
+      request_body {
+        max_size 10MB
+      }
+
       reverse_proxy django-lightning-service:80 {
         flush_interval -1
-        header_up Host {host}
-        header_up X-Real-IP {remote_host}
-        header_up X-Forwarded-For {remote_host}
-        header_up X-Forwarded-Proto {scheme}
+        transport http {
+          dial_timeout 5s
+          response_header_timeout 30s
+        }
       }
     }
 ---
@@ -29,10 +65,14 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: caddy-proxy
+  namespace: django-lightning
   labels:
     app: caddy-proxy
 spec:
-  replicas: 2
+  replicas: 1
+  revisionHistoryLimit: 5
+  strategy:
+    type: Recreate
   selector:
     matchLabels:
       app: caddy-proxy
@@ -41,65 +81,94 @@ spec:
       labels:
         app: caddy-proxy
     spec:
+      serviceAccountName: caddy-proxy
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 30
       securityContext:
         runAsNonRoot: true
-        runAsUser: 1000
-      affinity:
-        podAntiAffinity:
-          preferredDuringSchedulingIgnoredDuringExecution:
-          - weight: 100
-            podAffinityTerm:
-              labelSelector:
-                matchExpressions:
-                - key: app
-                  operator: In
-                  values:
-                  - caddy-proxy
-              topologyKey: kubernetes.io/hostname
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
-      - name: caddy
-        image: caddy:2-alpine
-        securityContext:
-          readOnlyRootFilesystem: true
-          allowPrivilegeEscalation: false
-        ports:
-        - containerPort: 80
-          name: http
-        - containerPort: 443
-          name: https
-        resources:
-          limits:
-            cpu: "500m"
-            memory: "512Mi"
-          requests:
-            cpu: "100m"
-            memory: "128Mi"
-        volumeMounts:
-        - name: caddy-config
-          mountPath: /etc/caddy/Caddyfile
-          subPath: Caddyfile
-        - name: caddy-data
-          mountPath: /data
-        - name: caddy-config-dir
-          mountPath: /config
-        - name: tmp-volume
-          mountPath: /tmp
+        - name: caddy
+          image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+          imagePullPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          ports:
+            - containerPort: 8080
+              name: http
+              protocol: TCP
+            - containerPort: 8443
+              name: https
+              protocol: TCP
+            - containerPort: 8081
+              name: health
+              protocol: TCP
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          startupProbe:
+            httpGet:
+              path: /proxy-health
+              port: health
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 10
+          livenessProbe:
+            httpGet:
+              path: /proxy-health
+              port: health
+            periodSeconds: 15
+            timeoutSeconds: 2
+            failureThreshold: 3
+          readinessProbe:
+            httpGet:
+              path: /proxy-health
+              port: health
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 3
+          volumeMounts:
+            - name: caddy-config
+              mountPath: /etc/caddy/Caddyfile
+              subPath: Caddyfile
+            - name: caddy-data
+              mountPath: /data
+            - name: caddy-config-dir
+              mountPath: /config
+            - name: tmp-volume
+              mountPath: /tmp
       volumes:
-      - name: caddy-config
-        configMap:
-          name: caddy-config
-      - name: caddy-data
-        persistentVolumeClaim:
-          claimName: caddy-data-pvc
-      - name: caddy-config-dir
-        emptyDir: {}
-      - name: tmp-volume
-        emptyDir: {}
+        - name: caddy-config
+          configMap:
+            name: caddy-config
+        - name: caddy-data
+          persistentVolumeClaim:
+            claimName: caddy-data-pvc
+        - name: caddy-config-dir
+          emptyDir:
+            sizeLimit: 16Mi
+        - name: tmp-volume
+          emptyDir:
+            sizeLimit: 16Mi
 ---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
   name: caddy-data-pvc
+  namespace: django-lightning
 spec:
   accessModes:
     - ReadWriteOnce
@@ -111,14 +180,19 @@ apiVersion: v1
 kind: Service
 metadata:
   name: caddy-service
+  namespace: django-lightning
+  labels:
+    app: caddy-proxy
 spec:
   type: LoadBalancer
   ports:
-  - port: 80
-    targetPort: 80
-    name: http
-  - port: 443
-    targetPort: 443
-    name: https
+    - port: 80
+      targetPort: http
+      protocol: TCP
+      name: http
+    - port: 443
+      targetPort: https
+      protocol: TCP
+      name: https
   selector:
     app: caddy-proxy

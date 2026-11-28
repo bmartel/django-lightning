@@ -1,0 +1,6 @@
+# Hadolint configuration for django-lightning
+ignored:
+  # Debian security updates frequently rotate package versions in trixie,
+  # making exact apt package version pins break builds over time. The base
+  # image itself is digest-pinned and scanned by Trivy on every build.
+  - DL3008

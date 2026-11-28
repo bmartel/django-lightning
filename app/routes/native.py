@@ -1,78 +1,52 @@
-"""Native Rust fast-path collection routes.
+"""Native fast-path collection endpoints for this project.
 
-These endpoints bypass the Django ORM and all Python serialization entirely:
-Rust (sqlx + serde) executes the query against a warm connection pool and
-returns pre-serialized JSON bytes, which are passed straight through to the
-HTTP response body with zero Python re-encoding.
+``register_native_collection`` turns a model into a keyset-paginated list endpoint
+executed and serialized by the Rust engine. It is closed by default: without
+explicit guards only authenticated staff can call it, because a list endpoint
+exposes every row of the table to whoever is allowed in.
 
-Registering a fast path for any Django model (including models in your own
-apps) takes one line once `manage.py generate_rust_models` has been run:
-
-    register_native_collection(api, path="/api/native/orders", model="order")
-
-Sensitive columns (password hashes, key hashes, secrets, tokens) are stripped
-at the Rust serialization layer by codegen, so they can never leak from these
-endpoints. Endpoints require authentication by default; pass
-``require_auth=False`` only for genuinely public datasets.
+For endpoints with their own filtering or shape, build the queryset in a normal
+handler and return ``await native_json_response(queryset)`` instead.
 """
 
-from django_bolt import BoltAPI, Depends
+from django_bolt import BoltAPI, Request
+from django_bolt.auth import IsAuthenticated
 
-from app.auth import get_current_user
-from app.native import fetch_model_page_response, is_rust_available
-
-DEFAULT_LIMIT = 100
-MAX_LIMIT = 1000
+from app.auth import jwt_auth, require_staff
+from app.models import Tenant, User
+from django_lightning.collections import register_native_collection
 
 
-def register_native_collection(
-    api: BoltAPI,
-    path: str,
-    model: str,
-    *,
-    require_auth: bool = True,
-    default_limit: int = DEFAULT_LIMIT,
-    max_limit: int = MAX_LIMIT,
-    tags: list[str] | None = None,
-    summary: str | None = None,
-) -> None:
-    """Register a keyset-paginated, Rust-native JSON collection endpoint.
-
-    Query parameters:
-        limit: page size (clamped to ``max_limit``).
-        after_id: keyset cursor; returns rows with primary key greater than this.
-    """
-    route_tags = tags or ["Native"]
-    route_summary = summary or f"Native Rust fast-path listing for model '{model}'"
-
-    if require_auth:
-
-        @api.get(path, tags=route_tags, summary=route_summary)
-        async def native_collection(
-            limit: int = default_limit,
-            after_id: int | None = None,
-            current_user: dict = Depends(get_current_user),
-        ):
-            return await fetch_model_page_response(
-                model, limit=limit, after_id=after_id, max_limit=max_limit
-            )
-
-    else:
-
-        @api.get(path, tags=route_tags, summary=route_summary)
-        async def native_collection_public(
-            limit: int = default_limit,
-            after_id: int | None = None,
-        ):
-            return await fetch_model_page_response(
-                model, limit=limit, after_id=after_id, max_limit=max_limit
-            )
+def _own_tenants(request: Request) -> dict:
+    """Row scope: only tenants the caller is a member of, while their account is active."""
+    return {
+        "members__user_id": int(request.context["user_id"]),
+        "members__user__is_active": True,
+    }
 
 
 def register_native_routes(api: BoltAPI) -> None:
-    """Register the default native fast-path collections for this project."""
-    if not is_rust_available():
-        return
+    # Staff-only directory of accounts. The guard rejects non-staff tokens in Rust;
+    # `authorize` then confirms against the database that the caller is still an
+    # active staff member, so a demotion or deactivation takes effect immediately
+    # rather than when the access token expires. The field list is explicit, so
+    # adding a column to the model never widens what this endpoint returns.
+    register_native_collection(
+        api,
+        "/api/native/users",
+        User,
+        fields=["id", "username", "email", "is_staff", "is_active", "date_joined"],
+        auth=[jwt_auth],
+        authorize=require_staff,
+    )
 
-    register_native_collection(api, "/api/native/users", "user")
-    register_native_collection(api, "/api/native/tenants", "tenant")
+    # Any signed-in user, but each caller only sees their own tenants.
+    register_native_collection(
+        api,
+        "/api/native/tenants",
+        Tenant,
+        fields=["id", "name", "slug", "created_at"],
+        auth=[jwt_auth],
+        guards=[IsAuthenticated()],
+        scope=_own_tenants,
+    )

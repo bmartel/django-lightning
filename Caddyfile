@@ -1,29 +1,40 @@
 # Development Caddyfile for django-lightning
-# Reverse proxies HTTP traffic on port 80 to the Django-Bolt app service (web:8000)
+# Proxies HTTP traffic on port 80 to the django-bolt service (web:8000).
 
 {
-	# Disable global HTTPS in local development
 	auto_https off
 	admin off
+
+	servers {
+		timeouts {
+			read_body 30s
+			read_header 10s
+			write 120s
+			idle 120s
+		}
+	}
 }
 
 :80 {
-	# High-efficiency compression for web assets and JSON payloads
 	encode zstd gzip
 
-	# Reverse proxy to django-bolt container
-	reverse_proxy web:8000 {
-		# Enable instant unbuffered streaming for WebSockets & Server-Sent Events (SSE)
-		flush_interval -1
-
-		# Pass real client IP and host header upstream
-		header_up Host {host}
-		header_up X-Real-IP {remote_host}
-		header_up X-Forwarded-For {remote_host}
-		header_up X-Forwarded-Proto {scheme}
+	# Match BOLT_MAX_UPLOAD_SIZE (10 MiB) in config/settings.py
+	request_body {
+		max_size 10MB
 	}
 
-	# Health check endpoint directly on reverse proxy
+	# Caddy sets X-Forwarded-For, X-Forwarded-Proto, and X-Forwarded-Host
+	# automatically and preserves the incoming Host header.
+	reverse_proxy web:8000 {
+		# Instant unbuffered streaming for WebSockets & Server-Sent Events (SSE)
+		flush_interval -1
+
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 30s
+		}
+	}
+
 	handle /proxy-health {
 		respond "OK" 200
 	}

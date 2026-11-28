@@ -1,0 +1,31 @@
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: django-lightning-api-pdb
+  namespace: django-lightning
+  labels:
+    app: django-lightning
+    component: api
+spec:
+  minAvailable: 2
+  unhealthyPodEvictionPolicy: IfHealthyBudget
+  selector:
+    matchLabels:
+      app: django-lightning
+      component: api
+---
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: django-lightning-worker-pdb
+  namespace: django-lightning
+  labels:
+    app: django-lightning
+    component: worker
+spec:
+  minAvailable: 1
+  unhealthyPodEvictionPolicy: IfHealthyBudget
+  selector:
+    matchLabels:
+      app: django-lightning
+      component: worker

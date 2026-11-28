@@ -1,0 +1,35 @@
+# Non-sensitive production configuration for django-lightning.
+#
+# Connection budget. Total PostgreSQL connections are about
+#   api replicas * WEB_CONCURRENCY * (DB_POOL_MAX_SIZE + NATIVE_DB_MAX_CONNECTIONS)
+#   + worker replicas * DB_POOL_MAX_SIZE
+# With the values below: 3 * 2 * (4 + 4) + 2 * 4 = 56 at the HPA minimum, which
+# fits PostgreSQL's default max_connections of 100. The HPA can scale to 20
+# replicas (328 connections): before raising replicas, put PgBouncer in front
+# (and set DB_USE_PGBOUNCER=1), raise max_connections, or lower hpa.yaml maxReplicas.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: django-lightning-config
+  namespace: django-lightning
+  labels:
+    app: django-lightning
+data:
+  DEBUG: "0"
+  DJANGO_SETTINGS_MODULE: "config.settings"
+  ALLOWED_HOSTS: "api.example.com"
+  WEB_CONCURRENCY: "2"
+  DB_POOL_MIN_SIZE: "1"
+  DB_POOL_MAX_SIZE: "4"
+  DB_POOL_TIMEOUT_SECONDS: "10"
+  DB_USE_PGBOUNCER: "0"
+  NATIVE_DB_MAX_CONNECTIONS: "4"
+  USE_REDIS_CACHE: "1"
+  WORKER_CONCURRENCY: "20"
+  TRUST_PROXY_HEADERS: "1"
+  # Narrow to your ingress controller / gateway pod CIDRs in production.
+  TRUSTED_PROXIES: "10.0.0.0/8,172.16.0.0/12,192.168.0.0/16"
+  SECURE_SSL_REDIRECT: "1"
+  SECURE_HSTS_SECONDS: "3600"
+  LOG_LEVEL: "INFO"
+  LOG_FORMAT: "json"

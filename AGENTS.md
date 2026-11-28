@@ -1,177 +1,147 @@
-# AGENTS.md — Django-Bolt Agentic Project Guidance
+# AGENTS.md
 
-Welcome agent. This repository is **django-lightning**, a high-performance starter project built on **Django 5.x** and **[django-bolt](https://github.com/dj-bolt/django-bolt)** (Rust-powered Tokio API engine delivering sub-5ms median latency).
+Guidance for AI coding agents (and new contributors) working in this repository.
+The code is the source of truth; when this file and the code disagree, fix this
+file.
 
----
+## What this repository is
 
-## 🚨 MANDATORY ARCHITECTURAL RULES
+- `django_lightning/`: a reusable Django app. It contains the Rust-native query
+  engine bridge (`native.py`, `collections.py`), typed settings (`env.py`,
+  `conf.py`), health checks, async data migrations, caching, query-plan
+  assertions, worker helpers, the developer MCP server, and management commands.
+  It must stay free of anything specific to the starter project: no imports from
+  `app` or `config`.
+- `app/`, `config/`, `manage.py`: the starter project that uses it (users,
+  tenants, API keys, routes, schemas, tasks).
+- `rust_core/`: Cargo workspace built by maturin into `django_lightning._native`.
+  Crates: `rust_core_pyo3` (PyO3 bindings only), `db_engine` (query engine),
+  `core_utils` (example domain crate), `app_models` (generated typed structs).
+- `cli/`: the `create-django-bolt` scaffolding binary. `tests/`: package tests
+  with the `tests/sampleapp` test app. `benchmarks/`: the benchmark harness.
+- Stack: Python 3.12+, Django 6, django-bolt 0.13, msgspec, PyO3 0.30, sqlx 0.9.
 
-### 1. Sole Server Engine (`runbolt`)
-- **NEVER use uvicorn, gunicorn, daphne, or hypercorn.**
-- **Django-Bolt uses its own native Rust-powered application server via `uv run manage.py runbolt`**.
-- Development: `uv run manage.py runbolt --dev`
-- Production (Docker / K8s / Fly.io): `uv run manage.py runbolt --host 0.0.0.0 --port 8000 --processes 4`
+## Rules that must not be broken
 
-### 2. `uv` Used Exclusively for Python Environments & Tooling
-- **Always use `uv` exclusively** for dependency management, virtualenv creation, running management tasks, linting, and testing:
-  - Development server: `uv run manage.py runbolt --dev`
-  - Migrations: `uv run manage.py makemigrations` & `uv run manage.py migrate`
-  - Tests: `uv run pytest`
-  - Code quality: `uv run ruff check .` and `uv run ruff format .`
-  - Package installation: `uv add <package>` or `uv pip install -e ".[dev]"`
+1. **Server.** The only application server is `manage.py runbolt`. Never add or
+   suggest uvicorn, gunicorn, daphne or hypercorn.
+2. **Tooling.** Use `uv` for every Python operation (`uv sync`, `uv add`,
+   `uv run ...`). Do not call `pip` directly. Use `just` recipes where one exists.
+3. **Async handlers.** Write `async def` handlers and use the async ORM
+   (`afirst`, `acreate`, `acount`, `aexists`, `aupdate`, `adelete`,
+   `async for`). Never call blocking ORM, network or hashing code on the event
+   loop; move unavoidable sync work to a thread (`asyncio.to_thread`,
+   `sync_to_async`). Multi-statement writes go in a sync function wrapped in
+   `transaction.atomic()` and called through `sync_to_async`.
+4. **Authorization is explicit and defaults to closed.** Every route that returns
+   or changes data declares who may call it (`guards=[...]`, or a dependency from
+   `app/auth.py` / `app/guards/`). Scope every queryset to the caller. Never
+   expose a model list endpoint to all authenticated users without row scoping.
+   `register_native_collection` is staff-only unless you pass `guards`.
+5. **No secrets or credentials in output.** Do not select or return columns such
+   as password or key hashes. List response fields explicitly (`.values(...)`,
+   `fields=[...]`).
+6. **Settings.** New configuration is a typed field on `EnvSettings`
+   (`app/config.py`), read in `config/settings.py`. Do not call
+   `os.environ.get()` in application code. Never weaken the production checks in
+   `django_lightning/env.py`.
+7. **SQL.** User input reaches SQL only as bound parameters. Do not build SQL
+   with string formatting. The native engine only receives SQL compiled from a
+   queryset.
+8. **Developer tooling stays local.** The MCP server and API docs are debug-only.
+   Do not add switches that expose them in production.
+9. **Tests accompany behaviour changes.** Run `just check` before finishing.
+   Tests that hit the API or the native engine use
+   `@pytest.mark.django_db(transaction=True)`.
+10. **No placeholder domain code.** The starter contains working building blocks
+    only (auth, tenancy, health, jobs). Do not add demo entities.
 
-### 3. Custom User Model, Ready-to-Work Auth & Django Admin
-- **Custom User Model**: This repository includes a Custom User model (`app.User` extending `AbstractUser`) configured via `AUTH_USER_MODEL = "app.User"`.
-- **Django Admin**: Ready out of the box at `/admin/`. Registered via `app/admin.py`. Run `uv run manage.py createsuperuser` to create admin credentials.
-- **Authentication**: JWT authentication utilities (`app.auth`), permission guards (`app.guards`), and profile endpoints (`/api/auth/register`, `/api/auth/login`, `/api/auth/me`) work out of the box.
+## Query performance rules
 
-### 4. Async First Handlers, Query Performance & Database Access
-- **Always write async handlers** (`async def`).
-- **Always use async ORM methods**:
-  - `await Model.objects.filter(...).afirst()`
-  - `await Model.objects.acreate(...)`
-  - `await Model.objects.filter(...).acount()`
-  - `await Model.objects.filter(...).aexists()`
-  - `await Model.objects.filter(...).aupdate(...)`
-  - `await instance.adelete()`
-- **High-Performance Query Rules & Anti-Pattern Prevention**:
-  - **N+1 Query Prevention**: Mandatory use of `select_related` (for ForeignKeys & OneToOneFields) and `prefetch_related` or `Prefetch()` (for ManyToManyFields & reverse ForeignKeys) before accessing related model attributes in loops or serializing response payloads.
-  - **Prevent Overfetching Fields**: Never fetch unused columns (especially large `TEXT`, `JSONB`, or `BYTEA` fields). Use `.only(...)` / `.defer(...)` when returning model instances, or `.values(...)` / `.values_list(...)` when returning raw dictionaries or tuples to reduce memory footprint and database network payload size.
-  - **Database Indexing Requirements**: Enforce proper indexes (`db_index=True`, `models.Index`, composite indexes for multi-column conditions, or `GinIndex` for JSONB/array fields) on all query filter columns, join keys, and `order_by` fields. Avoid unindexed case-insensitive wildcard searches (`icontains`) on large tables.
-  - **Join & Subquery Optimization**: Avoid multi-table cartesian products and redundant joins. Use selective filtering, `Exists()`, `Subquery()`, or `Prefetch(..., queryset=...)` with filtered child querysets instead of loading raw lists in Python memory.
-  - **Strict < 100ms Response Latency Budget**: All API endpoints MUST respond under **100ms** total latency regardless of table sizes or feature complexity. Use `LatencyBudgetMiddleware` to track and enforce request processing times. Exceeding 100ms triggers performance warnings and blocks scalability verification.
-  - **Surgical Query Profiling & Small-Dataset Index Guard**: Never rely on standard EXPLAIN against small test tables (where DB optimizers falsely hide missing indexes via temporary Seq Scans). Use `app.profiling.assert_scalable_query(queryset)` in tests to force index-path evaluation (`SET LOCAL enable_seqscan = OFF;`) and automatically fail tests on unindexed table scans, unindexed sorts, or cartesian joins.
-  - **Keyset Pagination over OFFSET**: Always use keyset pagination (`id > last_seen_id`) or `app.utils.akeyset_chunker` instead of SQL `OFFSET` on large datasets to avoid $O(N)$ query degradation.
-- **High-Volume Data Processing (1M+ Records)**:
-  - **Memory Optimization**: Use `.values()` / `.values_list()` to bypass Model instance creation, reducing RAM usage by 80%+. Use `aiterator(chunk_size=...)` for streaming.
-  - **Keyset Pagination**: Use `app.utils.akeyset_chunker` or indexed ID chunking (`id > last_id`) instead of SQL `OFFSET` to prevent $O(N)$ query degradation.
-  - **PgBouncer Safety**: In PgBouncer Transaction Mode (`pool_mode = transaction`), use keyset pagination or wrap `aiterator()` in `async with transaction.aatomic():` so server-side cursors do not fail with `cursor does not exist`.
-- **Never invoke blocking sync ORM calls in async handlers**.
+- Prevent N+1 queries: `select_related` for forward relations,
+  `prefetch_related`/`Prefetch` for reverse and many-to-many, or select related
+  columns directly with `.values("relation__field")`.
+- Fetch only the columns you return (`.values`, `.only`, `.defer`).
+- Every column used in `filter`, `order_by` or a join needs an index. In tests,
+  `await assert_scalable_query(queryset)` (`django_lightning.profiling`) fails on
+  table scans and unindexed sorts even when the test table is tiny.
+- Page with keysets (`pk__gt=last_seen`), not `OFFSET`. Use
+  `django_lightning.pagination.akeyset_chunker` to walk large tables.
+- Bound every list: slice querysets, clamp `limit` parameters.
+- For read endpoints prefer `native_json_response(queryset)`; it falls back to
+  the ORM on its own when something is unsupported.
+- Behind PgBouncer in transaction mode set `DB_USE_PGBOUNCER=1`.
 
-### 5. Data Validation & Schemas
-- **Use `msgspec.Struct` for request/response payloads**: It is up to 10-20x faster than Pydantic.
-- **Type-Safe Environment Settings (`app.config.EnvSettings`)**: All environment variables are parsed, coerced, and validated using a high-performance `msgspec.Struct` engine in `app/config.py` (`EnvSettings.load_from_env(base_dir=BASE_DIR)`). Avoid raw string `os.environ.get()` calls in settings.
-- **Use `django_bolt.serializers.Serializer`** when you need custom field validators (`@field_validator`) or model-level cross-field checks (`@model_validator`).
-- **Use parameter annotations**: Annotate inputs with `Query`, `Path`, `Header`, `Cookie`, `Form`, `File`, `Body`, or `Depends` from `django_bolt.param_functions`.
+## Native engine facts to rely on
 
-### 6. Realtime & Model Context Protocol (MCP)
-- **WebSockets & SSE**: Use `@api.get(...)` returning `StreamingResponse` for SSE, or `@api.websocket(...)` for WebSockets.
-- **bolt-mcp Production Guard**: MCP tools (`inspect_db_schema`, `run_query_explain`, `enqueue_saq_job`) are strictly for local AI-assisted development. The `/mcp` endpoint is strictly gated by `ENABLE_MCP_SERVER = DEBUG and ...` and MUST NEVER be registered in production (`DEBUG = False`).
+- `native_json_response`, `native_object_response`, `fetch_json`,
+  `fetch_json_sync` accept any model or `.values()` queryset. `values_list` and
+  `prefetch_related` are rejected with `TypeError`.
+- Output is equivalent to serializing the ORM result with msgspec. The parity
+  suite is `tests/test_native_engine.py`; extend it when adding a column type.
+- Native reads use separate connections and see committed data only.
+- Unsupported shapes fall back to the ORM (`NativeResult.native` tells which path
+  ran). Do not add code that assumes the extension is present; check
+  `is_native_available()` only for diagnostics.
+- Rust changes: keep PyO3 code in `rust_core_pyo3` and logic in domain crates;
+  release the GIL with `py.detach(...)` around blocking or CPU-bound work;
+  `cargo fmt`, `cargo clippy -- -D warnings` and `cargo test` must pass
+  (`just rust-lint`, `just rust-test`). `unsafe` is forbidden in the domain crates.
 
-### 7. Reverse Proxy Engine & Automated Let's Encrypt SSL
-- **Docker Compose**: Use **Caddy 2** as the default reverse proxy engine (`Caddyfile` for dev, `Caddyfile.prod` for prod).
-  - Dev mode: Proxies HTTP on port 80 to `web:8000`.
-  - Prod mode: Auto-manages Let's Encrypt / ZeroSSL TLS certs for `{$DOMAIN}` on ports 80/443 with persistent ACME volumes (`caddy_data`, `caddy_config`), security headers, and unbuffered streaming (`flush_interval -1`). Backend `web:8000` is shielded from direct public host access.
-- **Kubernetes**: Use **Cert-Manager** + `ClusterIssuer` (`letsencrypt-prod`) with `k8s/ingress.yaml`, or deploy the standalone **Caddy Gateway** (`k8s/caddy-ingress.yaml`). In dev (`k8s/dev`), use `dev-ingress.yaml` on HTTP port 80.
+## Layout conventions
 
-### 8. Modular Cargo Workspace Architecture for Rust Extensions (`rust_core`)
-- **Pattern 3 Cargo Workspace Default**: `rust_core` MUST be structured as a Cargo Workspace (`rust_core/Cargo.toml`).
-- **Domain Crate Isolation**: Do not put business logic into a single monolithic file. All Rust features MUST be developed in isolated domain crates under `rust_core/crates/<domain_crate>` (e.g. `crates/db_engine`, `crates/core_utils`, `crates/analytics`).
-- **PyO3 FFI Binding Crate**: Maturin builds `rust_core/crates/rust_core_pyo3/Cargo.toml` as the `cdylib` Python module, delegating calls to workspace crates.
-- **Model Codegen**: Run `uv run manage.py generate_rust_models` to update Django struct definitions in `rust_core/crates/db_engine/src/models.rs`.
-- **Workspace Testing**: Run `cargo test --manifest-path rust_core/Cargo.toml` to execute unit tests across all workspace crates simultaneously.
+- Routes: `app/routes/<area>.py` exposing `register_<area>_routes(api)`, mounted
+  in `app/api.py`. Schemas: `app/schemas/<area>.py` (`msgspec.Struct`; use
+  `django_bolt.serializers.Serializer` when custom validators are needed, and
+  `Annotated[..., msgspec.Meta(...)]` for length and pattern limits).
+- New Django apps work as usual (`uv run manage.py startapp <name>`, add to
+  `INSTALLED_APPS`). Async data migrations go in `<app>/async_migrations/`.
+- `uv run manage.py generate_resource app_label.ModelName` generates schemas,
+  CRUD routes and tests for an existing model.
+- After changing models: `uv run manage.py makemigrations`, and
+  `uv run manage.py generate_rust_models` (CI runs it with `--check`).
 
-### 9. Django App Conventions & Minimal Starter Principles
-- **Standard Django Apps (`startapp`)**: Standard Django app generation commands (`uv run manage.py startapp <app_name>`) and structure (`apps.py`, `models.py`, `admin.py`, `migrations/`) work natively. Always register new apps in `INSTALLED_APPS` in `config/settings.py`.
-- **Zero Cruft Principle**: This starter template is strictly minimal. Do NOT introduce dummy example domain entities (e.g. `article`, `product_demo`, `blog`). Only maintain functional core building blocks (Authentication, Authorization, Multi-Tenancy, System Health, Realtime/MCP infra).
-- **Clean Route Mounting**: Mount high-performance async API route modules in `app/api.py` (e.g. `register_<app>_routes(api)`).
-- **Automated Tooling Compatibility**: `uv run manage.py generate_rust_models` and MCP `inspect_db_schema` automatically discover and process models across all installed Django apps without manual configuration.
+## Commands
 
-
----
-
-## 🛠 AVAILABLE AGENT SKILLS INDEX (`.agents/skills/`)
-
-When completing specific subtasks, consult and adhere to the relevant skill file:
-
-- **[django-bolt-core](file:///.agents/skills/django-bolt-core/SKILL.md)**: `BoltAPI` initialization, routing, HTTP verbs, parameter extraction, and response formatting.
-- **[django-bolt-schemas-serializers](file:///.agents/skills/django-bolt-schemas-serializers/SKILL.md)**: `msgspec.Struct`, `Serializer` validation, field & model validators.
-- **[django-bolt-auth-security](file:///.agents/skills/django-bolt-auth-security/SKILL.md)**: Custom User Model, JWT authentication, permission guards (`@guard`), CORS, rate limiting, and security headers.
-- **[django-bolt-async-orm-db](file:///.agents/skills/django-bolt-async-orm-db/SKILL.md)**: Async Django ORM, query optimization (`select_related`), connection pooling, and migrations.
-- **[django-bolt-realtime-mcp](file:///.agents/skills/django-bolt-realtime-mcp/SKILL.md)**: SSE, WebSockets, streaming responses, and `bolt-mcp` (Streamable HTTP MCP server).
-- **[django-bolt-background-workers](file:///.agents/skills/django-bolt-background-workers/SKILL.md)**: Ultra-high-throughput async queue worker engine (`SAQ` + Redis) with 10,000+ jobs/sec and ~30MB RAM footprint.
-- **[django-bolt-testing-observability](file:///.agents/skills/django-bolt-testing-observability/SKILL.md)**: `TestClient` unit tests, `pytest-asyncio`, Scalar OpenAPI docs at `/docs`, timing & logging middleware.
-- **[django-bolt-docker](file:///.agents/skills/django-bolt-docker/SKILL.md)**: Multi-stage Docker builds using `uv`, `.dockerignore`, and local multi-service orchestration via `docker-compose.yml`.
-- **[django-bolt-kubernetes](file:///.agents/skills/django-bolt-kubernetes/SKILL.md)**: Production Kubernetes manifests in `k8s/` (`deployment.yaml`, `service.yaml`, `ingress.yaml`, `configmap.yaml`, `secret.yaml`, `hpa.yaml`).
-- **[django-bolt-fly-io](file:///.agents/skills/django-bolt-fly-io/SKILL.md)**: `fly.toml` configuration, Fly Postgres binding, environment secrets, and deployment.
-- **[django-bolt-migration](file:///.agents/skills/django-bolt-migration/SKILL.md)**: Migration guides from FastAPI, DRF, and Django Ninja to `django-bolt`.
-- **[django-bolt-rust-interop](file:///.agents/skills/django-bolt-rust-interop/SKILL.md)**: Native Rust core extension integration (`rust_core`), PyO3 bindings, GIL releasing (`py.allow_threads`), Rayon parallel processing, optional scaffolding, and packaging best practices.
-- **[agentic-task-orchestration](file:///.agents/skills/agentic-task-orchestration/SKILL.md)**: Autonomous worktree creation, task implementation, CI pipeline monitoring, automated PR creation, review, and safe backlog merging.
-
-
----
-
-## 💻 DEVELOPER WORKFLOW COMMANDS (UV EXCLUSIVELY)
-
-This project uses `just` (or `uv`) for all tasks:
-
-- **Build Rust CLI**: `just build-cli` (or `cargo build --manifest-path cli/Cargo.toml --release`)
-- **Scaffold New Project (Rust CLI)**: `create-django-bolt new <name> [-p dest]`
-- **Scaffold New Project (Script)**: `just new-project <name> [dest]` (or `uv run python scripts/create-project.py <name> [dest]`)
-- **Start Local Server**: `just dev` (or `uv run manage.py runbolt --dev`)
-- **Start All Local Services**: `just dev-all` (concurrently starts API dev server + SAQ worker)
-- **Scaffold Resource Domain**: `uv run manage.py generate_resource <ModelName> --fields "..."`
-- **Seed Synthetic Data**: `just seed count=100` (or `uv run manage.py seed_db --users 100`)
-- **Start Background Worker**: `just worker` (or `uv run saq app.tasks.settings`)
-- **Run Tests**: `just test` (or `uv run pytest -v`)
-- **Run Linting**: `just lint` (or `uv run ruff check .`)
-- **Format Code**: `just format` (or `uv run ruff format .`)
-- **Database Migrations**: `just makemigrations` and `just migrate`
-- **Docker Development**: `just docker-up` and `just docker-down`
-- **Deploy to Fly.io**: `just deploy-fly`
-- **Deploy to Kubernetes**: `just k8s-apply`
-
-
----
-
-## 📁 PROJECT DIRECTORY STRUCTURE
-
+```bash
+just install          # uv sync (builds the Rust extension)
+just dev              # uv run manage.py runbolt --dev
+just dev-all          # API server + SAQ worker
+just test             # uv run pytest -q   (SQLite)
+just test-postgres    # same suite against PostgreSQL
+just lint             # uv run ruff check .
+just format           # uv run ruff format .
+just check-types      # uv run mypy app config django_lightning
+just rust-dev         # rebuild the extension after Rust edits (debug build)
+just rust-test        # cargo test --manifest-path rust_core/Cargo.toml
+just rust-lint        # cargo fmt --check + clippy -D warnings
+just check            # all of the above, as CI runs them
+just doctor           # uv run manage.py lightning_doctor
+just audit            # dependency and security scanners
 ```
-django-lightning/
-├── AGENTS.md                            # Master guidance for AI agents (this file)
-├── README.md                            # Project overview & documentation
-├── pyproject.toml                       # Dependencies managed by uv (django, django-bolt, bolt-mcp, msgspec, etc.)
-├── manage.py                            # Django CLI configured for django-bolt (runbolt)
-├── justfile                             # Command shortcuts executing uv
-├── Dockerfile                           # Production multi-stage Docker build with uv
-├── docker-compose.yml                   # Local dev environment (API, Postgres, Redis)
-├── fly.toml                             # Fly.io deployment specification
-│
-├── cli/                                 # Ultra-fast Rust CLI tool (create-django-bolt)
-│   ├── Cargo.toml
-│   └── src/main.rs
-│
-├── .agents/                             # Comprehensive Agent Skills & Tasks directory
-│   ├── skills/                          # Modular agent skills
-│   │   ├── django-bolt-core/SKILL.md
-│   │   ├── django-bolt-schemas-serializers/SKILL.md
-│   │   ├── django-bolt-auth-security/SKILL.md
-│   │   ├── django-bolt-async-orm-db/SKILL.md
-│   │   ├── django-bolt-realtime-mcp/SKILL.md
-│   │   ├── django-bolt-background-workers/SKILL.md
-│   │   ├── django-bolt-testing-observability/SKILL.md
-│   │   ├── django-bolt-docker/SKILL.md
-│   │   ├── django-bolt-kubernetes/SKILL.md
-│   │   ├── django-bolt-fly-io/SKILL.md
-│   │   └── django-bolt-migration/SKILL.md
-│   └── tasks/                           # Project task tracking backlog
-│
-├── config/                              # Django settings & ASGI/WSGI entrypoints
-│   ├── settings.py                      # Configured with AUTH_USER_MODEL = "app.User"
-│   ├── urls.py
-│   ├── asgi.py
-│   └── wsgi.py
-│
-├── app/                                 # Main application code
-│   ├── api.py                           # BoltAPI initialization & route mounting
-│   ├── models.py                        # Custom User Model (AbstractUser) out of the box
-│   ├── auth.py                          # JWT authentication utilities
-│   ├── tasks.py                         # High-performance SAQ background tasks
-│   ├── schemas/                         # msgspec Structs and Serializers
-│   ├── guards/                          # Custom permission guards
-│   ├── routes/                          # API endpoints (health, auth, realtime, mcp)
-│   └── tests/                           # Async pytest suite (test_admin, test_auth, test_tasks, test_mcp)
-│
-├── k8s/                                 # Kubernetes manifests (Deployment, Service, Ingress, HPA)
-└── .github/workflows/                   # CI/CD & release automation pipelines
-```
+
+First-time setup: `cp .env.example .env && uv sync && uv run manage.py migrate`.
+
+## Skills
+
+Task-specific guidance lives in `.agents/skills/<name>/SKILL.md`. Read the
+relevant one before working in that area:
+
+| Skill | Use it for |
+| :-- | :-- |
+| `django-bolt-core` | `BoltAPI`, routing, parameters, responses |
+| `django-bolt-schemas-serializers` | `msgspec.Struct`, `Serializer`, validation |
+| `django-bolt-auth-security` | Tokens, API keys, guards, rate limiting, headers |
+| `django-bolt-async-orm-db` | Async ORM, query rules, pooling, native reads |
+| `django-bolt-rust-interop` | The Rust workspace, PyO3, the native engine |
+| `django-bolt-async-migrations` | Two-phase background data migrations |
+| `django-bolt-background-workers` | SAQ jobs, cron, worker settings |
+| `django-bolt-realtime-mcp` | SSE, WebSockets, the developer MCP server |
+| `django-bolt-testing-observability` | Test client, fixtures, logging, latency budget |
+| `django-bolt-migration` | Moving an existing Django/DRF/FastAPI app over |
+| `django-bolt-docker` | Dockerfile and Compose |
+| `django-bolt-kubernetes` | Manifests under `k8s/` |
+| `django-bolt-fly-io` | `fly.toml` and Fly deployment |
+| `agentic-task-orchestration` | Worktrees, CI monitoring, pull requests |
+
+The existing-project adoption guide is `docs/MIGRATING.md`.

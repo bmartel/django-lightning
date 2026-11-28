@@ -1,7 +1,7 @@
 import pytest
 from django.contrib.auth import get_user_model
 
-from app.utils import akeyset_chunker
+from django_lightning.pagination import akeyset_chunker
 
 User = get_user_model()
 

@@ -1,0 +1,68 @@
+name: Validate Kubernetes Manifests
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "k8s/**"
+      - ".kube-linter.yaml"
+      - "Dockerfile"
+      - ".github/workflows/validate-k8s.yml"
+  pull_request:
+    paths:
+      - "k8s/**"
+      - ".kube-linter.yaml"
+      - ".github/workflows/validate-k8s.yml"
+
+concurrency:
+  group: validate-k8s-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
+
+jobs:
+  validate-k8s:
+    name: Validate & Lint Kubernetes Manifests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Validate YAML Syntax
+        run: |
+          python3 -c "
+          import glob, yaml
+          for path in sorted(glob.glob('k8s/**/*.yaml', recursive=True)):
+              with open(path, encoding='utf-8') as f:
+                  list(yaml.safe_load_all(f))
+              print(f'OK: {path}')
+          "
+
+      - name: Build Kustomize overlays
+        run: |
+          for overlay in k8s k8s/bootstrap k8s/migrate k8s/dev; do
+            kubectl kustomize "$overlay" > "/tmp/rendered-$(basename "$overlay").yaml"
+          done
+          # Migrations and deployments must run the same image.
+          test "$(grep -h 'image: ghcr.io' /tmp/rendered-k8s.yaml /tmp/rendered-migrate.yaml | sort -u | wc -l)" -eq 1
+
+      - name: Validate Kubernetes schemas (kubeconform)
+        run: |
+          docker run --rm -v "${{ github.workspace }}:/work:ro" -w /work \
+            ghcr.io/yannh/kubeconform:v0.7.0 \
+            -strict -summary -ignore-missing-schemas -skip Kustomization,Component k8s
+          # Also validate what kustomize actually renders.
+          for rendered in /tmp/rendered-*.yaml; do
+            docker run --rm -i ghcr.io/yannh/kubeconform:v0.7.0 \
+              -strict -summary -ignore-missing-schemas - < "$rendered"
+          done
+
+      - name: Lint Kubernetes Manifests (kube-linter)
+        uses: stackrox/kube-linter-action@87802a2f4e01abebb3ee3c67a3002fea71f6eae5 # v1.0.7
+        with:
+          directory: k8s
+          config: .kube-linter.yaml
+          fail-on-invalid-resource: true

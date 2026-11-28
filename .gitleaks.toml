@@ -1,0 +1,17 @@
+title = "django-lightning gitleaks configuration"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Ignore build and cache directories"
+paths = [
+  '''(?:^|/)\.venv/''',
+  '''(?:^|/)\.git/''',
+  '''(?:^|/)\.mypy_cache/''',
+  '''(?:^|/)\.pytest_cache/''',
+  '''(?:^|/)\.ruff_cache/''',
+  '''(?:^|/)target/''',
+  '''(?:^|/)rust_core/target/''',
+  '''(?:^|/)cli/target/''',
+]

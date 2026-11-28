@@ -1,0 +1,21 @@
+[package]
+name = "app_models"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+description = "Typed row structs generated from this project's Django models (manage.py generate_rust_models)"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+sqlx = { workspace = true, features = ["derive", "time", "json", "uuid", "rust_decimal"] }
+# Direct dependencies only to enable serde on the types sqlx re-exports, so the
+# generated structs can derive Serialize/Deserialize.
+time = { version = "0.3", features = ["serde", "formatting", "parsing"] }
+uuid = { version = "1", features = ["serde"] }
+rust_decimal = { version = "1", features = ["serde"] }
+
+[lints]
+workspace = true

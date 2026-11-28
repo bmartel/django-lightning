@@ -1,21 +1,91 @@
-name: CI/CD Pipeline
+name: CI
 
 on:
   push:
-    branches: [ main, develop ]
+    branches: [main, develop]
   pull_request:
-    branches: [ main ]
+    branches: [main]
 
-permissions:
-  contents: read
+concurrency:
+  group: ci-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions: {}
 
 jobs:
-  test:
+  python-lint-and-checks:
+    name: Python Lint, Types & Django Checks
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv & Python 3.13
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      # >>> rust
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust_core
+      # <<< rust
+
+      - name: Install locked environment
+        run: uv sync --frozen
+
+      # >>> template-only
+      - name: Lockfiles match manifest versions
+        run: python3 scripts/sync-lock-versions.py --check
+      # <<< template-only
+
+      - name: Ruff lint
+        run: uv run --no-sync ruff check .
+
+      - name: Ruff format check
+        run: uv run --no-sync ruff format --check .
+
+      - name: Static type check (mypy)
+        run: uv run --no-sync mypy app config django_lightning
+
+      - name: Django deploy checks
+        run: |
+          SECRET_KEY="$(uv run --no-sync python -c 'import secrets; print(secrets.token_urlsafe(48))')" \
+          DATABASE_URL="sqlite:////tmp/ci-check.sqlite3" \
+          ALLOWED_HOSTS="localhost" \
+          SECURE_HSTS_SECONDS="31536000" \
+          SECURE_HSTS_PRELOAD="1" \
+          uv run --no-sync manage.py check --deploy --fail-level WARNING
+          rm -f /tmp/ci-check.sqlite3
+
+      - name: Check pending migrations
+        env:
+          DEBUG: "1"
+        run: uv run --no-sync manage.py makemigrations --check --dry-run
+
+  test:
+    name: Pytest (${{ matrix.database }})
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [sqlite, postgres]
 
     services:
       postgres:
-        image: postgres:16-alpine
+        image: postgres:18.7-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
         env:
           POSTGRES_USER: lightning
           POSTGRES_PASSWORD: lightningpass
@@ -23,53 +93,215 @@ jobs:
         ports:
           - 5432:5432
         options: >-
-          --health-cmd pg_isready
-          --health-interval 10s
+          --health-cmd "pg_isready -U lightning -d lightningdb"
+          --health-interval 5s
           --health-timeout 5s
-          --health-retries 5
+          --health-retries 10
 
       redis:
-        image: redis:7-alpine
+        image: redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
         ports:
           - 6379:6379
         options: >-
           --health-cmd "redis-cli ping"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 10
 
     steps:
-      - uses: actions/checkout@v7
-
-      - name: Install uv
-        uses: astral-sh/setup-uv@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          enable-cache: true
+          persist-credentials: false
 
-      - name: Set up Python
-        uses: actions/setup-python@v5
+      - name: Set up uv & Python 3.13
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
         with:
           python-version: "3.13"
+          enable-cache: true
 
-      - name: Install dependencies & Build Native Extension
-        run: |
-          uv venv
-          uv pip install maturin
-          uv run maturin develop
-          uv pip install -e ".[dev]"
+      # >>> rust
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
 
-      - name: Run Linting
-        run: |
-          uv run ruff check .
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust_core
+      # <<< rust
 
-      - name: Run Tests
+      - name: Install locked environment
+        run: uv sync --frozen
+
+      - name: Run test suite (SQLite)
+        if: matrix.database == 'sqlite'
         env:
-          SECRET_KEY: ci-secret-key-12345
+          REDIS_URL: redis://localhost:6379/0
+        run: uv run --no-sync pytest -q
+
+      - name: Run test suite (Postgres + Redis)
+        if: matrix.database == 'postgres'
+        env:
           DATABASE_URL: postgres://lightning:lightningpass@localhost:5432/lightningdb
           REDIS_URL: redis://localhost:6379/0
-        run: |
-          uv run pytest -v
+        run: uv run --no-sync pytest -q
 
-      - name: Build Docker Image
+  # >>> rust
+  rust-core:
+    name: Rust Core (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust_core
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path rust_core/Cargo.toml --all --check
+
+      - name: Run clippy
+        run: cargo clippy --manifest-path rust_core/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --manifest-path rust_core/Cargo.toml
+  # <<< rust
+
+  # >>> template-only
+  rust-cli:
+    name: Rust CLI (fmt, clippy, test)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+          components: rustfmt, clippy
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: cli
+
+      - name: Check formatting
+        run: cargo fmt --manifest-path cli/Cargo.toml --all --check
+
+      - name: Run clippy
+        run: cargo clippy --manifest-path cli/Cargo.toml --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test --manifest-path cli/Cargo.toml
+  # <<< template-only
+
+  # >>> template-only
+  adoption-smoke:
+    name: Adoption Smoke Test (wheel into a plain Django + DRF project)
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up uv & Python 3.13
+        uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
+        with:
+          python-version: "3.13"
+          enable-cache: true
+
+      - name: Set up Rust toolchain
+        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        with:
+          toolchain: stable
+
+      - name: Cache Rust build artifacts
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: rust_core
+
+      - name: Build wheel
+        run: uv build --wheel --out-dir dist
+
+      - name: Adopt into a fresh project and verify
+        run: ./scripts/adoption-smoke.sh dist/*.whl
+  # <<< template-only
+
+  docker-smoke:
+    name: Docker Production Image Smoke Test
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+
+      - name: Build production runner image
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          target: runner
+          load: true
+          tags: django-lightning:ci-test
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+      - name: Smoke test hardened container
         run: |
-          docker build -t django-lightning:test .
+          set -euo pipefail
+          KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(48))')"
+
+          # >>> rust
+          docker run --rm \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            django-lightning:ci-test \
+            python -c "from django_lightning.native import is_native_available; assert is_native_available()"
+          # <<< rust
+
+          CID="$(docker run -d \
+            --read-only \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            --cap-drop ALL \
+            --security-opt no-new-privileges \
+            -p 127.0.0.1:18000:8000 \
+            -e DEBUG=0 \
+            -e SECRET_KEY="$KEY" \
+            -e DATABASE_URL="sqlite:////tmp/smoke.sqlite3" \
+            -e ALLOWED_HOSTS="localhost,127.0.0.1" \
+            -e WEB_CONCURRENCY=1 \
+            django-lightning:ci-test)"
+          trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
+
+          for _ in $(seq 1 30); do
+            if curl -fsS http://127.0.0.1:18000/health/live; then
+              exit 0
+            fi
+            sleep 1
+          done
+          docker logs "$CID"
+          exit 1

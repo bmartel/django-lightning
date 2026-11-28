@@ -1,33 +1,53 @@
-import re
+from typing import Annotated
 
 import msgspec
+from django.core.exceptions import ValidationError
+from django.core.validators import URLValidator, validate_email
 from django_bolt.serializers import Serializer, field_validator
 
-EMAIL_REGEX = re.compile(r"^[a-zA-Z0-9_.+-]+@[a-zA-Z0-9-]+\.[a-zA-Z0-9-.]+$")
-USERNAME_REGEX = re.compile(r"^[\w.@+-]+$")
+# Length limits are enforced by msgspec while decoding, before any Python code
+# runs, so oversized input is rejected cheaply.
+Username = Annotated[str, msgspec.Meta(min_length=3, max_length=150, pattern=r"^[\w.@+-]+$")]
+Password = Annotated[str, msgspec.Meta(min_length=10, max_length=128)]
+LoginPassword = Annotated[str, msgspec.Meta(min_length=1, max_length=128)]
+Bio = Annotated[str, msgspec.Meta(max_length=500)]
+AvatarURL = Annotated[str, msgspec.Meta(max_length=200)]
+
+_validate_http_url = URLValidator(schemes=["http", "https"])
+
+
+def _clean_avatar_url(value: str) -> str:
+    value = value.strip()
+    if not value:
+        return ""
+    try:
+        _validate_http_url(value)
+    except ValidationError:
+        raise ValueError("Avatar URL must be a valid http:// or https:// URL") from None
+    return value
 
 
 class LoginIn(Serializer):
-    username: str
-    password: str
+    username: Annotated[str, msgspec.Meta(min_length=1, max_length=150)]
+    password: LoginPassword
 
     @field_validator("username")
     def validate_username(self, value: str) -> str:
-        clean_val = value.strip()
-        if not clean_val:
+        value = value.strip()
+        if not value:
             raise ValueError("Username cannot be empty")
-        return clean_val
-
-    @field_validator("password")
-    def validate_password(self, value: str) -> str:
-        if not value or not value.strip():
-            raise ValueError("Password cannot be empty")
         return value
+
+
+class RefreshIn(msgspec.Struct):
+    refresh_token: Annotated[str, msgspec.Meta(min_length=1, max_length=4096)]
 
 
 class TokenOut(msgspec.Struct):
     access_token: str
-    token_type: str = "bearer"
+    token_type: str = "bearer"  # noqa: S105 - OAuth token type label, not a credential
+    expires_in: int = 0
+    refresh_token: str = ""
 
 
 class UserOut(msgspec.Struct):
@@ -40,81 +60,48 @@ class UserOut(msgspec.Struct):
 
 
 class UserUpdateIn(Serializer):
-    bio: str | None = None
-    avatar_url: str | None = None
+    bio: Bio | None = None
+    avatar_url: AvatarURL | None = None
 
     @field_validator("bio")
     def validate_bio(self, value: str | None) -> str | None:
-        if value is None:
-            return None
-        if len(value) > 500:
-            raise ValueError("Bio cannot exceed 500 characters")
-        return value.strip()
+        return None if value is None else value.strip()
 
     @field_validator("avatar_url")
     def validate_avatar_url(self, value: str | None) -> str | None:
-        if value is None or value.strip() == "":
-            return ""
-        clean_val = value.strip()
-        if not (clean_val.startswith("http://") or clean_val.startswith("https://")):
-            raise ValueError("Avatar URL must start with http:// or https://")
-        if len(clean_val) > 2048:
-            raise ValueError("Avatar URL cannot exceed 2048 characters")
-        return clean_val
+        return None if value is None else _clean_avatar_url(value)
 
 
 class UserCreate(Serializer):
-    username: str
-    email: str
-    password: str
-    bio: str = ""
-    avatar_url: str = ""
+    username: Username
+    email: Annotated[str, msgspec.Meta(min_length=3, max_length=254)]
+    password: Password
+    bio: Bio = ""
+    avatar_url: AvatarURL = ""
 
     @field_validator("username")
     def validate_username(self, value: str) -> str:
-        clean_val = value.strip()
-        if not clean_val:
-            raise ValueError("Username cannot be empty")
-        if len(clean_val) < 3:
-            raise ValueError("Username must be at least 3 characters long")
-        if len(clean_val) > 150:
-            raise ValueError("Username cannot exceed 150 characters")
-        if not USERNAME_REGEX.match(clean_val):
-            raise ValueError("Username contains invalid characters")
-        return clean_val
+        return value.strip()
 
     @field_validator("email")
-    def validate_email(self, value: str) -> str:
-        clean_val = value.strip().lower()
-        if not clean_val:
-            raise ValueError("Email address cannot be empty")
-        if not EMAIL_REGEX.match(clean_val):
-            raise ValueError("Invalid email address format")
-        return clean_val
+    def validate_email_address(self, value: str) -> str:
+        value = value.strip().lower()
+        try:
+            validate_email(value)
+        except ValidationError:
+            raise ValueError("Invalid email address") from None
+        return value
 
     @field_validator("password")
     def validate_password(self, value: str) -> str:
-        if not value or not value.strip():
-            raise ValueError("Password cannot be empty or whitespace only")
-        if len(value) < 8:
-            raise ValueError("Password must be at least 8 characters long")
-        if len(value) > 128:
-            raise ValueError("Password cannot exceed 128 characters")
+        if not value.strip():
+            raise ValueError("Password cannot be whitespace only")
         return value
 
     @field_validator("bio")
     def validate_bio(self, value: str) -> str:
-        if len(value) > 500:
-            raise ValueError("Bio cannot exceed 500 characters")
         return value.strip()
 
     @field_validator("avatar_url")
     def validate_avatar_url(self, value: str) -> str:
-        if not value or not value.strip():
-            return ""
-        clean_val = value.strip()
-        if not (clean_val.startswith("http://") or clean_val.startswith("https://")):
-            raise ValueError("Avatar URL must start with http:// or https://")
-        if len(clean_val) > 2048:
-            raise ValueError("Avatar URL cannot exceed 2048 characters")
-        return clean_val
+        return _clean_avatar_url(value)

@@ -1,0 +1,30 @@
+# Reviewed Trivy findings that are not defects in this repository. Each entry is
+# limited to the files it was reviewed for; the same rule still applies elsewhere.
+misconfigurations:
+  # The image tag is set in exactly one place, k8s/components/image, and applied
+  # by kustomize to every workload and to the migration Job. The manifests are
+  # not meant to be applied without it.
+  - id: KSV-0013
+    paths:
+      - "k8s/deployment.yaml"
+      - "k8s/deployment-worker.yaml"
+      - "k8s/migrate/job-migration.yaml"
+    statement: Image tag is pinned by the k8s/components/image kustomize component.
+
+  # The rule only trusts a fixed list of cloud-provider registries. The image is
+  # this project's own, published to GHCR by the release workflow.
+  - id: KSV-0125
+    paths:
+      - "k8s/deployment.yaml"
+      - "k8s/deployment-worker.yaml"
+      - "k8s/migrate/job-migration.yaml"
+    statement: The project's own image on GHCR; registry allowlisting is a cluster policy.
+
+  # False positives from key-name matching: LOG_LEVEL and SECURE_HSTS_SECONDS are
+  # not secrets, and the Caddy match is a Permissions-Policy response header.
+  # Secrets are never placed in these ConfigMaps (see k8s/examples).
+  - id: KSV-01010
+    paths:
+      - "k8s/bootstrap/configmap.yaml"
+      - "k8s/caddy-ingress.yaml"
+    statement: Non-secret settings and a response header matched by name.

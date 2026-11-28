@@ -3,42 +3,63 @@
 default:
     @just --list
 
-# Scaffold a new project from this starter template
+# >>> template-only
+# Scaffold a new project from this checkout (tracked files only)
 new-project name dest="":
-    uv run python scripts/create-project.py {{name}} {{dest}}
+    cargo run --release --manifest-path cli/Cargo.toml -- new {{name}} {{ if dest == "" { "" } else { "-p " + dest } }} -t . --yes
 
 # Build the Rust CLI tool (create-django-bolt)
 build-cli:
     cargo build --manifest-path cli/Cargo.toml --release
+# <<< template-only
 
+# Sync the locked Python environment (with dev tools)
+install:
+    uv sync --frozen
+
+# >>> rust
 # Generate Rust struct definitions from Django models
 rust-codegen:
     uv run manage.py generate_rust_models
 
-# Compile Rust core in debug mode for local development
+# Compile the Rust extension in debug mode (fast rebuilds while editing Rust)
 rust-dev: rust-codegen
-    uv run maturin develop
+    uv run maturin develop --uv
 
-
-# Compile Rust core in release mode for maximum production performance
+# Compile the Rust extension in release mode
 rust-build:
-    uv run maturin build --release --manifest-path rust_core/crates/rust_core_pyo3/Cargo.toml --out target/wheels && uv pip install target/wheels/*.whl
+    uv run maturin develop --uv --release
 
-
-# Run unit tests for Rust native core crate workspace
+# Run unit tests for the Rust native core workspace
 rust-test:
     cargo test --manifest-path rust_core/Cargo.toml
 
+# Check Rust formatting and Clippy lints
+rust-lint:
+    cargo fmt --manifest-path rust_core/Cargo.toml --all --check
+    cargo clippy --manifest-path rust_core/Cargo.toml --all-targets -- -D warnings
+# <<< rust
 
-# Run reproducible HTTP benchmark (oha/wrk) against a running server
-bench path="/health" duration="30s" connections="64":
+# Benchmark one URL of an already running server (oha or wrk)
+bench path="/health/live" duration="30s" connections="64":
     ./scripts/bench.sh {{path}} {{duration}} {{connections}}
 
-# Benchmark the standard health endpoint and the Rust-native DB fast path
-bench-all:
-    ./scripts/bench.sh /health 30s 64
-    @echo "NOTE: /api/native/users requires AUTH_HEADER='Authorization: Bearer <jwt>'"
-    -AUTH_HEADER="${AUTH_HEADER:-}" ./scripts/bench.sh /api/native/users 30s 64
+# Run the full benchmark suite and print a Markdown report (starts its own server).
+# Uses SQLite with one process unless DATABASE_URL points at PostgreSQL.
+bench-all *args:
+    uv sync --group bench
+    uv run python benchmarks/run.py {{args}}
+
+# >>> template-only
+# Build a wheel and verify it can be adopted by a plain Django + DRF project
+adoption-smoke:
+    rm -rf dist && uv build --wheel --out-dir dist
+    ./scripts/adoption-smoke.sh dist/*.whl
+# <<< template-only
+
+# Run project environment and configuration diagnostics
+doctor:
+    uv run manage.py lightning_doctor
 
 # Run local development server using django-bolt (runbolt) via uv
 dev:
@@ -52,10 +73,9 @@ dev-all:
 seed count="50":
     uv run manage.py seed_db --users {{count}}
 
-# Run high-performance SAQ background job worker process
+# Run the SAQ background job worker
 worker:
     uv run saq app.tasks.settings
-
 
 # Run database migrations via uv
 migrate:
@@ -81,42 +101,82 @@ createsuperuser:
 collectstatic:
     uv run manage.py collectstatic --noinput
 
-# Run automated tests with pytest via uv
+# Run automated tests with pytest (SQLite by default)
 test:
+    uv run pytest -v
+
+# Run automated tests against Postgres (set DATABASE_URL or defaults to local compose DB)
+test-postgres:
+    DATABASE_URL="${DATABASE_URL:-postgres://lightning:lightningpass@127.0.0.1:5432/lightningdb}" \
+    REDIS_URL="${REDIS_URL:-redis://127.0.0.1:6379/0}" \
     uv run pytest -v
 
 # Run linting with ruff via uv
 lint:
     uv run ruff check .
 
-# Run static type checking with mypy via uv
-check-types:
-    uv run mypy app config
-
-# Run full project verification suite (linting, type checking, pytest, rust tests)
-check: lint check-types test rust-test
-
-# Fix linting errors via uv
+# Format Python code with ruff via uv
 format:
     uv run ruff format .
 
-# Start local dev services with docker-compose
+# Check Python formatting without modifying files
+format-check:
+    uv run ruff format --check .
+
+# Run static type checking with mypy via uv
+check-types:
+    uv run mypy app config django_lightning
+
+# Run the full CI verification suite locally
+check: lint format-check check-types test
+    SECRET_KEY="$(uv run python -c 'import secrets; print(secrets.token_urlsafe(48))')" \
+    DATABASE_URL="sqlite:////tmp/just-check.sqlite3" \
+    ALLOWED_HOSTS="localhost" \
+    SECURE_HSTS_SECONDS="31536000" \
+    SECURE_HSTS_PRELOAD="1" \
+    uv run manage.py check --deploy --fail-level WARNING
+    rm -f /tmp/just-check.sqlite3
+    DEBUG=1 uv run manage.py makemigrations --check --dry-run
+    # >>> rust
+    just rust-lint
+    just rust-test
+    # <<< rust
+
+# Run dependency and security scanners locally
+audit:
+    uv export --frozen --no-hashes --no-emit-project -o /tmp/requirements.audit.txt
+    uvx pip-audit -r /tmp/requirements.audit.txt --no-deps --disable-pip
+    rm -f /tmp/requirements.audit.txt
+    docker run --rm -i -v "${PWD}/.hadolint.yaml:/.hadolint.yaml:ro" hadolint/hadolint:latest < Dockerfile
+    docker run --rm -v "${PWD}:/repo:ro" -w /repo zricethezav/gitleaks:v8.30.1 dir . --config .gitleaks.toml --no-banner
+    docker run --rm -v "${PWD}:/work:ro" -w /work aquasec/trivy:latest config /work --skip-dirs .venv,.git,k8s/examples --ignorefile .trivyignore.yaml --exit-code 1
+    actionlint
+    uvx zizmor --min-severity low .github/workflows
+    just k8s-validate
+    # >>> rust
+    cargo audit --file rust_core/Cargo.lock
+    # <<< rust
+    # >>> template-only
+    cargo audit --file cli/Cargo.lock
+    # <<< template-only
+
+# Start local dev services with Docker Compose
 docker-dev:
     docker compose up --build
 
-# Start production stack locally with docker-compose.prod.yml (domain & ssl options)
+# Start production stack locally with docker-compose.prod.yml
 docker-prod domain="localhost" email="admin@example.com":
     DOMAIN={{domain}} LETSENCRYPT_EMAIL={{email}} docker compose -f docker-compose.prod.yml up --build
 
-# Stop local docker services
+# Stop local Docker Compose services and remove volumes
 docker-down:
     docker compose down -v
 
-# Build production docker image locally (target: runner)
+# Build production Docker image locally (target: runner)
 docker-build:
     docker build --target runner -t django-lightning:latest .
 
-# Build development docker image locally (target: dev)
+# Build development Docker image locally (target: dev)
 docker-build-dev:
     docker build --target dev -t django-lightning:dev .
 
@@ -124,24 +184,44 @@ docker-build-dev:
 deploy-fly:
     fly deploy
 
-# Apply production Kubernetes manifests (standard ingress + cert-manager)
+# Validate Kubernetes manifests (kustomize builds, kubeconform, kube-linter)
+k8s-validate:
+    kubectl kustomize k8s > /dev/null
+    kubectl kustomize k8s/bootstrap > /dev/null
+    kubectl kustomize k8s/migrate > /dev/null
+    kubectl kustomize k8s/dev > /dev/null
+    docker run --rm -v "${PWD}:/work:ro" -w /work ghcr.io/yannh/kubeconform:latest -strict -summary -ignore-missing-schemas -skip Kustomization,Component k8s
+    docker run --rm -v "${PWD}:/work:ro" -w /work stackrox/kube-linter:latest lint k8s
+
+# First deployment only: namespace, service accounts and configuration
+k8s-bootstrap:
+    kubectl apply -k k8s/bootstrap
+
+# Run schema migrations as a Job with the deployment image, and wait for it
+k8s-migrate:
+    kubectl -n django-lightning delete job django-lightning-migrate --ignore-not-found
+    kubectl apply -k k8s/migrate
+    kubectl -n django-lightning wait --for=condition=complete --timeout=300s job/django-lightning-migrate
+
+# Apply production Kubernetes manifests (Kustomize base + standard Ingress)
 k8s-apply:
     kubectl apply -f k8s/cert-manager-issuer.yaml
-    kubectl apply -f k8s/
+    kubectl apply -k k8s
 
 # Apply production Kubernetes manifests with standalone Caddy gateway proxy
 k8s-apply-caddy:
+    kubectl apply -k k8s
     kubectl apply -f k8s/caddy-ingress.yaml
-    kubectl apply -f k8s/
+
+# Apply production Kubernetes manifests with Gateway API HTTPRoute
+k8s-apply-gateway:
+    kubectl apply -k k8s
+    kubectl apply -f k8s/httproute.yaml
 
 # Apply local development Kubernetes manifests
 k8s-dev:
     kubectl apply -k k8s/dev
 
-# Run Kubernetes pre-rollout schema migration job
-k8s-migrate:
-    kubectl apply -f k8s/job-migration.yaml
-
-# Delete Kubernetes manifests
+# Delete production Kubernetes manifests
 k8s-delete:
-    kubectl delete -f k8s/
+    kubectl delete -k k8s
