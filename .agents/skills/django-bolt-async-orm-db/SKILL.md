@@ -1,6 +1,6 @@
 ---
 name: django-bolt-async-orm-db
-description: High-performance async database access using Django's async ORM (aget, acreate, afilter, aupdate, adelete, select_related, prefetch_related, only, defer, values), query optimization, indexing strategies, PgBouncer compatibility, and zero-downtime migrations.
+description: High-performance async database access using Django 6.x async ORM, the schema-less Rust native query path (django_lightning.native and register_native_collection), query scalability profiling, UUID7Field, keyset pagination, PgBouncer compatibility, and zero-downtime migrations.
 compatibility: Agentic coding assistants building web applications with django-bolt.
 metadata:
   category: database
@@ -9,391 +9,254 @@ metadata:
 
 # Django-Bolt Async ORM & Database Access
 
-## Dual Database Query Engine Paradigm
+## Two Complementary Database Paths
 
-`django-lightning` supports two database access mechanisms:
-1. **Django Async ORM (`app/models.py`)**: Standard, primary database interface for REST APIs, CRUD, Auth, Admin, and business logic.
-2. **High-Performance Rust DB Engine (`rust_core::db` + `sqlx`)**: Optional high-throughput query engine for sub-millisecond API endpoints (>50k RPS), vector searches, bulk transformations, and streaming aggregations. Synchronized with Django models via `just rust-codegen` (`generate_rust_models`).
+1. **Django 6.x Async ORM (`afirst`, `acreate`, `aupdate`, `adelete`, `asave`)**: Used for writes, transactions, auth checks, admin, and handlers that need full model instances or custom Python field converters.
+2. **Rust-Native Query Fast Path (`django_lightning.native` and `django_lightning.collections`)**: Schema-less query execution powered by `sqlx` + `tokio` (`rust_core/crates/db_engine`). Django compiles any `QuerySet` to SQL and bind parameters; Rust runs the query on its own connection pool and writes rows straight into a JSON byte buffer without allocating Python model instances or dicts.
+   - **Automatic Fallback**: If the native extension is not built, the database is not PostgreSQL or file-backed SQLite, a field uses custom Python conversion (`from_db_value` / `get_db_converters`), or a parameter/column type is unsupported, the helper transparently serves the equivalent result through the Django ORM.
+   - **Transaction Semantics**: Native queries run on separate pooled connections and see **committed data only** (like a read replica). Inside `transaction.atomic()`, `fetch_json_sync` falls back to the ORM so uncommitted writes are visible; in async handlers, use the ORM directly when you must read uncommitted writes from the same transaction.
 
-## ⚡ Native Time-Ordered UUIDv7 Primary Keys (`UUID7Field`)
+For comparing DRF, async ORM `.values()`, and the native path on your hardware, run the benchmark harness at `benchmarks/run.py` (`uv sync --group bench && uv run python benchmarks/run.py`).
 
-`django-lightning` provides native time-ordered 128-bit **UUIDv7** primary key support in `app.fields.UUID7Field`:
+## Native Fast Path Helpers
 
-- **B-Tree Index Friendly**: Unlike random UUIDv4 (which causes severe B-Tree index fragmentation and cache misses on insertion), UUIDv7 embeds a 48-bit millisecond timestamp at the beginning of the UUID bytes. New records append sequentially to the rightmost index page in PostgreSQL (identical B-Tree locality to `BigAutoField`).
-- **PostgreSQL 128-Bit Native Storage**: Stored in PostgreSQL's native 16-byte `uuid` column type.
-- **Python 3.13+ & Rust Native Speed**: Generates time-ordered UUIDv7 via standard library `uuid.uuid7()` or PyO3 Rust extension fallback (`gen_uuid7()`).
+### Custom Handlers (`native_json_response`, `native_object_response`, `fetch_json`)
+
+```python
+from django_bolt import BoltAPI
+
+from app.models import Tenant
+from django_lightning.native import (
+    fetch_json,
+    fetch_json_sync,
+    native_json_response,
+    native_object_response,
+)
+
+api = BoltAPI()
+
+
+@api.get("/api/tenants/public")
+async def list_tenants(limit: int = 50):
+    queryset = Tenant.objects.order_by("id").values("id", "name", "slug")[: max(1, min(limit, 200))]
+    return await native_json_response(queryset)
+
+
+@api.get("/api/tenants/by-slug/{slug}")
+async def get_tenant(slug: str):
+    queryset = Tenant.objects.filter(slug=slug).values("id", "name", "slug")
+    return await native_object_response(queryset, not_found="Tenant not found")
+```
+
+Note:
+- `fetch_json(queryset, one=False, cursor_field=None)` returns a `NativeResult(json: bytes, rows: int, cursor: bytes | None, native: bool)`.
+- `fetch_json_sync(...)` provides the synchronous equivalent for management commands and sync views.
+- Model querysets (without `.values()`) are normalized with sensitive columns removed (`LIGHTNING["SENSITIVE_FIELD_PATTERNS"]`); `.prefetch_related()` is not supported on the native path (select related columns with `.values("relation__field")` instead).
+
+### One-Line Keyset Collections (`register_native_collection`)
+
+`register_native_collection` registers a keyset-paginated `GET` endpoint (`?limit=` and `?after=`, returning `X-Next-Cursor` header or `{"items": [...], "next_cursor": ...}` with `envelope=True`). **Authorization is closed by default**: without `guards=`, it requires `[IsAuthenticated(), Requires("is_staff", True)]`.
+
+```python
+from django_bolt import BoltAPI, Request
+from django_bolt.auth import IsAuthenticated
+
+from app.auth import jwt_auth
+from app.models import Tenant, User
+from django_lightning.collections import register_native_collection
+
+api = BoltAPI()
+
+
+def own_tenants(request: Request) -> dict[str, int]:
+    return {"members__user_id": int(request.context["user_id"])}
+
+
+# Staff-only by default
+register_native_collection(
+    api,
+    "/api/native/users",
+    User,
+    fields=["id", "username", "email", "is_staff", "is_active", "date_joined"],
+    auth=[jwt_auth],
+)
+
+# Signed-in callers, scoped per caller
+register_native_collection(
+    api,
+    "/api/native/tenants",
+    Tenant,
+    fields=["id", "name", "slug", "created_at"],
+    auth=[jwt_auth],
+    guards=[IsAuthenticated()],
+    scope=own_tenants,
+)
+```
+
+## Time-Ordered UUIDv7 Keys (`django_lightning.fields.UUID7Field`)
+
+`UUID7Field` stores a 128-bit RFC 9562 time-ordered UUID (`uuid.uuid7` on Python 3.14+, monotonic pure-Python fallback on 3.12/3.13) so inserts append at the end of B-tree indexes instead of scattering like UUIDv4:
 
 ```python
 from django.db import models
-from app.fields import UUID7Field
+
+from django_lightning.fields import UUID7Field
 
 
-class Organization(models.Model):
+class AuditRecord(models.Model):
     id = UUID7Field(primary_key=True)
     name = models.CharField(max_length=255)
 ```
 
----
-
 ## Mandatory Async ORM Patterns
 
-
-In `django-bolt` async route handlers, **never call blocking sync ORM methods** (`filter()`, `get()`, `create()`, `save()`, `delete()`). Always use the `a` prefixed async methods!
-
-```python
-from app.models import Item
-
-# Async Get / Filter
-item = await Item.objects.filter(id=item_id).afirst()
-exists = await Item.objects.filter(name=name).aexists()
-count = await Item.objects.filter(is_active=True).acount()
-
-# Async Create / Update / Delete
-new_item = await Item.objects.acreate(name="Widget", price=19.99)
-await Item.objects.filter(is_active=False).aupdate(price=0.0)
-await item.adelete()
-
-# Async Iteration
-async for item in Item.objects.filter(is_active=True)[:50]:
-    print(item.name)
-```
-
----
-
-## ⚡ High-Performance Query Optimization Rules
-
-To guarantee high throughput and low latency (~60k+ RPS), all database queries must avoid common ORM pitfalls: **N+1 queries**, **field overfetching**, **missing database indexes**, and **unoptimized SQL joins**.
-
-### 1. Eliminating N+1 Queries (`select_related` & `prefetch_related`)
-
-An N+1 query bug occurs when code iterates over $N$ parent objects and accesses a related object on each iteration, causing $1 + N$ separate database round-trips.
-
-#### ❌ POOR PERFORMANCE (N+1 Queries):
-```python
-# Triggers 1 query for orders + N queries for user on each iteration!
-orders = [order async for order in Order.objects.filter(status="paid")[:100]]
-for order in orders:
-    print(order.user.username)  # 💥 Separate DB query per order!
-```
-
-#### ✅ OPTIMAL PERFORMANCE (`select_related` for ForeignKeys / OneToOne):
-`select_related` performs an SQL `JOIN` in a single query.
+Never invoke blocking sync ORM calls inside `async def` handlers:
 
 ```python
-# Executes 1 single SQL query with JOIN
-orders = [order async for order in Order.objects.select_related("user").filter(status="paid")[:100]]
-for order in orders:
-    print(order.user.username)  # Zero extra DB queries!
+from app.models import Tenant, User
+
+user = await User.objects.filter(username="alex").afirst()
+exists = await Tenant.objects.filter(slug="acme").aexists()
+count = await User.objects.filter(is_active=True).acount()
+
+tenant = await Tenant.objects.acreate(name="Acme", slug="acme")
+await Tenant.objects.filter(id=tenant.id).aupdate(name="Acme Corp")
+await tenant.adelete()
+
+async for row in User.objects.filter(is_active=True).values("id", "username")[:50]:
+    _ = row["username"]
 ```
 
-#### ✅ OPTIMAL PERFORMANCE (`prefetch_related` for ManyToMany / Reverse ForeignKeys):
-`prefetch_related` executes 2 queries (parent records + batch child records via SQL `IN (...)`).
+## Query Optimization Rules
+
+### 1. Prevent N+1 Queries (`select_related` & `prefetch_related`)
 
 ```python
 from django.db.models import Prefetch
-from app.models import Category, Item
 
-# Fetch categories and prefetch active items in 2 queries total
-categories = [
-    cat
-    async for cat in Category.objects.prefetch_related(
+from app.models import Tenant, TenantMember
+
+# Single SQL JOIN for ForeignKey / OneToOne
+memberships = [
+    m async for m in TenantMember.objects.select_related("tenant", "user").filter(user_id=1)[:50]
+]
+
+# Batched child fetch for reverse ForeignKey / ManyToMany
+tenants = [
+    t
+    async for t in Tenant.objects.prefetch_related(
         Prefetch(
-            "items", queryset=Item.objects.filter(is_active=True).only("id", "name", "category_id")
+            "members", queryset=TenantMember.objects.only("id", "tenant_id", "user_id", "role")
         )
-    )
+    )[:50]
 ]
 ```
 
----
-
-### 2. Preventing Field Overfetching (`.only()`, `.defer()`, `.values()`)
-
-By default, Django SELECTs all columns (`SELECT *`). Fetching unneeded `TEXT`, `JSONB`, or `BYTEA` columns increases database disk I/O, network latency, and Python memory overhead.
-
-#### ❌ POOR PERFORMANCE (Overfetching large fields):
-```python
-# SELECT * fetches heavy `audit_log_json`, `raw_payload`, `avatar_blob` even if unused!
-users = [user async for user in User.objects.filter(is_active=True)[:100]]
-```
-
-#### ✅ OPTIMAL PERFORMANCE (`.only()` for specific Model fields):
-```python
-# SELECTs ONLY `id`, `username`, `email`
-users = [
-    user async for user in User.objects.only("id", "username", "email").filter(is_active=True)[:100]
-]
-```
-
-#### ✅ OPTIMAL PERFORMANCE (`.defer()` to omit specific heavy columns):
-```python
-# SELECTs all columns EXCEPT `raw_payload` and `avatar_blob`
-users = [
-    user
-    async for user in User.objects.defer("raw_payload", "avatar_blob").filter(is_active=True)[:100]
-]
-```
-
-#### ✅ OPTIMAL PERFORMANCE (`.values()` / `.values_list()` for primitives):
-Bypasses Model object creation entirely, returning plain Python dicts/tuples (80%+ memory reduction):
+### 2. Prevent Column Overfetching (`.only()`, `.defer()`, `.values()`)
 
 ```python
-# Returns list of primitive dicts: [{'id': 1, 'email': 'user@example.com'}]
-user_dicts = [row async for row in User.objects.filter(is_active=True).values("id", "email")[:100]]
+# Select only needed columns
+users = [u async for u in User.objects.only("id", "username", "email").filter(is_active=True)[:100]]
+
+# Defer large text/blob fields
+users_light = [u async for u in User.objects.defer("bio").filter(is_active=True)[:100]]
+
+# Skip model instantiation entirely
+user_rows = [row async for row in User.objects.filter(is_active=True).values("id", "email")[:100]]
 ```
 
----
+### 3. Indexing Guidelines
 
-### 3. Database Indexing Guidelines & Best Practices
+- Index filter, join, and sort columns via `db_index=True`, `models.Index`, or `models.UniqueConstraint` (avoid redundant `Index` when a `UniqueConstraint` / `unique_together` already creates the composite index, as noted on `TenantMember` in `app/models.py`).
+- For JSONB or trigram wildcard searches on PostgreSQL, use `GinIndex` and `OpClass("col", name="gin_trgm_ops")`.
+- For adding indexes to large PostgreSQL tables in production, use `AddIndexConcurrently` in a migration with `atomic = False`.
 
-Queries filtering or sorting on unindexed columns force PostgreSQL to perform full table scans (`Seq Scan`), causing query duration to grow linearly $O(N)$ with table size.
+### 4. Subqueries (`Exists` / `Subquery`)
 
-#### Single & Composite B-Tree Indexes
-- **Single-Column Indexes**: Add `db_index=True` for foreign keys, status flags, or lookup fields searched individually (`User.email`, `Order.status`).
-- **Composite Indexes (Leftmost Prefix Rule)**: Place fields filtered/sorted together into a multi-column `models.Index`. Order matters: column with highest selectivity or `WHERE` equality should be first, followed by range/sort columns.
+Avoid materializing large ID lists for `id__in=[...]`; use `Exists` or `Subquery` instead:
 
-```python
-class Order(models.Model):
-    user = models.ForeignKey(User, on_delete=models.CASCADE)
-    status = models.CharField(max_length=20, db_index=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-
-    class Meta:
-        indexes = [
-            # Supports queries like: WHERE user_id = X AND status = Y ORDER BY created_at DESC
-            models.Index(
-                fields=["user", "status", "-created_at"], name="order_user_status_created_idx"
-            ),
-        ]
-```
-
-#### PostgreSQL Special Indexes (GIN & Trigram)
-- **JSONB / Array Fields**: Use `GinIndex` for efficient JSON key lookups and array containment (`@>`).
-- **Wildcard Search (`icontains`)**: Unindexed `icontains` performs `LIKE '%search%'` requiring full table scans. Use PostgreSQL `gin_trgm_ops` trigram index for fast wildcard searches.
-
-```python
-from django.contrib.postgres.indexes import GinIndex, OpClass
-from django.db import models
-
-
-class Article(models.Model):
-    title = models.CharField(max_length=255)
-    metadata = models.JSONField(default=dict)
-
-    class Meta:
-        indexes = [
-            # GIN index for fast JSONB querying
-            GinIndex(fields=["metadata"], name="article_metadata_gin"),
-            # Trigram GIN index for fast title__icontains searches
-            GinIndex(
-                OpClass("title", name="gin_trgm_ops"),
-                name="article_title_trgm_idx",
-            ),
-        ]
-```
-
-#### Concurrent Indexing for Existing Large Tables
-When adding indexes to large existing production tables, use `AddIndexConcurrently` in Django migrations with `atomic = False` to prevent blocking WRITE locks on the table:
-
-```python
-from django.db import migrations, models
-from django.contrib.postgres.operations import AddIndexConcurrently
-
-
-class Migration(migrations.Migration):
-    atomic = False  # Mandatory for concurrent index creation
-
-    dependencies = [("app", "0005_previous")]
-
-    operations = [
-        AddIndexConcurrently(
-            model_name="order",
-            index=models.Index(fields=["created_at"], name="order_created_at_concurrent_idx"),
-        ),
-    ]
-```
-
----
-
-### 4. Efficient Joins, Subqueries & Aggregations
-
-#### Avoid Massive `IN (...)` Lists with `Exists()` / `Subquery()`
-Passing large lists of IDs into `filter(id__in=huge_id_list)` generates bloated SQL queries and consumes excessive RAM. Use `Exists()` or `Subquery()` instead.
-
-#### ❌ POOR PERFORMANCE (In-memory ID list evaluation):
-```python
-paid_user_ids = [u["id"] async for u in User.objects.filter(is_paid=True).values("id")]
-orders = [order async for order in Order.objects.filter(user_id__in=paid_user_ids)]
-```
-
-#### ✅ OPTIMAL PERFORMANCE (`Exists()` subquery in single SQL execution):
 ```python
 from django.db.models import Exists, OuterRef
 
-paid_users = User.objects.filter(id=OuterRef("user_id"), is_paid=True)
-orders = [
-    order
-    async for order in Order.objects.annotate(has_paid_user=Exists(paid_users)).filter(
-        has_paid_user=True
-    )
+from app.models import TenantMember, User
+
+owners = TenantMember.objects.filter(user_id=OuterRef("pk"), role=TenantMember.ROLE_OWNER)
+owner_users = [
+    u async for u in User.objects.annotate(is_owner=Exists(owners)).filter(is_owner=True)[:50]
 ]
 ```
 
----
+### 5. Scalability Profiling (`django_lightning.profiling`)
 
-### 5. Surgical Query Scalability Profiling & Small-Dataset Index Testing
-
-> [!WARNING]
-> **Small-Dataset Optimizer Illusion**: On small test tables (e.g. 5–10 rows in test DBs), database query planners choose `Seq Scan` over `Index Scan` because reading 1 page is faster than index lookup overhead. This falsely hides missing indexes in test environments, leading to production latency explosions on large tables!
-
-#### Forcing Index-Path Evaluation (`SET LOCAL enable_seqscan = OFF;`)
-The surgical solution is `app.profiling.assert_scalable_query(queryset)`. It executes `EXPLAIN (FORMAT JSON)` under `SET LOCAL enable_seqscan = OFF;` (or parses query plans for SQLite) to force the query planner to evaluate index paths. If no index exists, it instantly catches unindexed table scans, unindexed sorts, and cartesian joins regardless of dataset size!
+On small test tables, database planners pick `Seq Scan` even when an index exists. `assert_scalable_query` runs PostgreSQL `EXPLAIN (FORMAT JSON)` inside a rolled-back transaction with `SET LOCAL enable_seqscan = OFF` (or SQLite `EXPLAIN QUERY PLAN`) to detect unindexed scans, unindexed sorts, and unindexed nested loops:
 
 ```python
 import pytest
-from app.models import Order
-from app.profiling import assert_scalable_query, UnscalableQueryError
+
+from app.models import User
+from django_lightning.profiling import assert_scalable_query
 
 
 @pytest.mark.django_db(transaction=True)
-async def test_order_search_query_scalability():
-    # Query building
-    queryset = Order.objects.filter(user_id=123, status="paid").order_by("-created_at")
-
-    # Surgically assert that index paths exist for filters and sorting
+async def test_user_lookup_is_indexed():
+    queryset = User.objects.filter(id=1).order_by("id")
     report = await assert_scalable_query(queryset)
     assert report.is_scalable is True
 ```
 
-To inspect executed SQL queries and timing during development:
+## Keyset Pagination & Large-Table Processing (`django_lightning.pagination`)
+
+Avoid SQL `OFFSET` on large tables. Use keyset pagination (`id > last_pk`) or `akeyset_chunker`:
 
 ```python
-from django.db import connection
+from app.models import User
+from django_lightning.pagination import akeyset_chunker
 
-# Reset query log and count executed queries in async code
-connection.queries_log.clear()
-users = [u async for u in User.objects.select_related("profile").filter(is_active=True)[:10]]
-print(f"Executed queries: {len(connection.queries)}")
+
+async def process_active_users() -> None:
+    qs = User.objects.filter(is_active=True)
+    async for chunk in akeyset_chunker(qs, chunk_size=2000, fields=("id", "email")):
+        for row in chunk:
+            _ = (row["id"], row["email"])
 ```
 
----
+## Connection Pooling & PgBouncer Compatibility
 
-## High-Volume Data Processing & Memory Optimization (1M+ Records)
+In `config/settings.py`:
+- Async ORM calls run on worker threads, so persistent per-thread connections (`CONN_MAX_AGE > 0` without a pool) exhaust PostgreSQL connection limits (`manage.py check` flags `django_lightning.W002`; combining `OPTIONS['pool']` with `CONN_MAX_AGE != 0` fails with `django_lightning.E002`).
+- Use `conn_max_age=0` with `OPTIONS["pool"]` (`psycopg` pool, sized by `DB_POOL_MIN_SIZE` / `DB_POOL_MAX_SIZE`), plus `LIGHTNING["NATIVE_MAX_CONNECTIONS"]` (`NATIVE_DB_MAX_CONNECTIONS`) for the native pool. Total PostgreSQL connections per replica are roughly `WEB_CONCURRENCY * (DB_POOL_MAX_SIZE + NATIVE_DB_MAX_CONNECTIONS) + worker_connections`.
+- **PgBouncer Transaction Mode (`DB_USE_PGBOUNCER=1`)**: Sets `DATABASES["default"]["DISABLE_SERVER_SIDE_CURSORS"] = True` (a top-level key on the database dict, not inside `OPTIONS`), omits the in-process `psycopg` pool, and sets `LIGHTNING["NATIVE_PREPARED_STATEMENTS"] = False`. Use `akeyset_chunker` or wrap `aiterator()` in `async with transaction.aatomic():` so server-side cursors are never split across pooled connections.
 
-Django `Model` instances carry Python heap overhead (`__dict__`, signals, metadata). Loading 1,000,000 model objects into memory at once can balloon RAM usage to gigabytes and cause Out-Of-Memory (OOM) crashes.
+See `django_lightning/conf.py` for all `LIGHTNING` settings keys (`NATIVE_ENABLED`, `NATIVE_MAX_CONNECTIONS`, `NATIVE_ACQUIRE_TIMEOUT_MS`, `NATIVE_QUERY_TIMEOUT_MS`, `NATIVE_STATEMENT_TIMEOUT_MS`, `NATIVE_PREPARED_STATEMENTS`, `SENSITIVE_FIELD_PATTERNS`, `LATENCY_BUDGET_MS`, `WORKER_QUEUE`).
 
-### 1. Bypass Model Instantiation (`.values()` / `.values_list()`)
-When you don't need `.save()` method overhead, fetch raw primitive `dict` or `tuple` rows. This reduces memory footprint by **80%+** and improves query speed by **5x-10x**.
+## Response Caching (`django_lightning.cache`)
 
-```python
-# Fetches lightweight dicts: {'id': 101, 'email': 'alex@example.com'}
-query = User.objects.filter(status="pending").values("id", "email")
-async for row in query.aiterator(chunk_size=5000):
-    await send_webhook(row["id"], row["email"])
-```
+`@cache_response(ttl=60, key_prefix="...", vary_on_user=True, raw=False)` caches `msgspec`-encoded JSON in Django's cache backend, deduplicates concurrent in-flight misses per key in the process, and degrades gracefully if the cache backend is unreachable. Invalidate keys with `await ainvalidate_cache_key(key)`.
 
-### 2. Async Cursor Streaming (`aiterator(chunk_size=...)`)
-Stream DB cursor rows lazily in chunks instead of fetching all records at once into Python memory:
-
-```python
-async for record in MyModel.objects.filter(is_processed=False).aiterator(chunk_size=2000):
-    await process_record(record)
-```
-
-### 3. Keyset Pagination (ID Chunking)
-Avoid SQL `OFFSET` on large tables (which degrades to $O(N)$ query time). Filter by indexed primary key `id > last_seen_id`:
-
-```python
-from app.utils import akeyset_chunker
-
-# Use ready-to-go akeyset_chunker helper for zero-memory degradation and PgBouncer safety
-async for chunk in akeyset_chunker(User.objects.filter(is_active=True), chunk_size=2000):
-    for row in chunk:
-        await process_user(row["id"], row["email"])
-```
-
-### 4. Set-Based Bulk Operations (`abulk_create` & `abulk_update`)
-Perform updates in single batch SQL queries instead of per-row `save()` loops:
-
-```python
-# Update 1,000 records in a single database round-trip
-await User.objects.filter(id__in=batch_ids).aupdate(status="processed")
-```
-
----
-
-## PgBouncer Connection Pooling Compatibility
-
-In **PgBouncer Transaction Pooling Mode** (`pool_mode = transaction`), PgBouncer assigns PostgreSQL server connections for the duration of a single transaction/query. Standard Django `aiterator()` uses PostgreSQL **Named Server-Side Cursors** (`DECLARE cursor_name CURSOR FOR ...`), which can fail with `ERROR: cursor does not exist` if subsequent `FETCH` calls are routed to a different connection.
-
-### Production Solutions for PgBouncer
-
-1. **Keyset Pagination (`id > last_id`) — Recommended**: Does not use server-side cursors. Each batch is a self-contained 2ms query that grabs and immediately releases its connection back to the pool.
-2. **Transaction Pinning (`transaction.aatomic()`)**: Wrapping `aiterator()` inside `async with transaction.aatomic()` pins the PgBouncer server connection to the client for the duration of the transaction block.
-3. **Separate Worker Connection Pool**: Configure background queue workers (`saq`, `async_migrate`) to connect via PostgreSQL direct port 5432 or PgBouncer Session Pool mode, while web API routes (`runbolt`) connect via transaction-pooled port 6432.
-4. **`DISABLE_SERVER_SIDE_CURSORS = True`**: Set in `DATABASES['default']['OPTIONS']` to disable named server-side cursors globally in Django.
-
----
-
-## Migration Strategy Decision Matrix
-
-| Requirement / Scenario | Recommended Tool | `atomic` Setting | Execution Phase |
-| --- | --- | --- | --- |
-| **Fast Structural DDL** (add nullable column, new model) | Standard Django Migration (`AddField`, `CreateModel`) | `atomic = True` | Pre-rollout (K8s Job / Fly `release_command`) |
-| **PostgreSQL Concurrent Index** (index large existing table) | `AddIndexConcurrently` | `atomic = False` | Pre-rollout (K8s Job / Fly `release_command`) |
-| **Heavy Data Backfill / Transformation** | `BaseAsyncMigration` + `RunAsyncMigration("name")` | N/A (Chunked async ORM) | Post-rollout (SAQ Worker / `async_migrate`) |
-| **3-Phase Expand/Contract Schema Change** | Phase 1 DDL -> Phase 2 DML -> Phase 3 DDL | Phase 1/3: DDL, Phase 2: DML | Pre-rollout 1 -> Post-rollout -> Pre-rollout 2 |
-
----
-
-## Triggering Async Migrations in Standard Django Migrations
-
-Use `RunAsyncMigration` inside `app/migrations/*.py` to link async backfills directly to Django migration steps:
+## Triggering Async Migrations in Schema Migrations
 
 ```python
 from django.db import migrations, models
-from app.async_migrations.operations import RunAsyncMigration
+
+from django_lightning.async_migrations import RunAsyncMigration
 
 
 class Migration(migrations.Migration):
-    # Set atomic = False if using AddIndexConcurrently or non-atomic operations
-    atomic = False
+    atomic = False  # Required for RunAsyncMigration and AddIndexConcurrently
 
     dependencies = [
-        ("app", "0002_asyncmigration"),
+        ("django_lightning", "0001_initial"),
     ]
 
     operations = [
-        # 1. Non-blocking PostgreSQL index creation
         migrations.AddIndex(
             model_name="user",
             index=models.Index(fields=["created_at"], name="user_created_at_idx"),
         ),
-        # 2. Register/Enqueue Async Background Data Backfill for post-rollout worker execution
         RunAsyncMigration("0001_example_backfill", sync=False),
     ]
 ```
 
-- `sync=False` (default): Registers the async migration in `PENDING` state for SAQ worker execution post-rollout without holding up container startup.
-- `sync=True`: Executes the async migration inline during `uv run manage.py migrate`.
+## Standard Django Apps & Rust Struct Codegen
 
----
-
-## Standard Django App Creation & Model Codegen
-
-### 1. Generating & Registering New Apps
-Create domain apps using standard Django conventions:
-```bash
-uv run manage.py startapp <app_name>
-```
-Register the app in `INSTALLED_APPS` inside `config/settings.py`:
-```python
-INSTALLED_APPS = [
-    ...,
-    "<app_name>.apps.<AppConfigClassName>",
-]
-```
-
-### 2. Automatic Tooling & Rust Codegen Introspection
-- **Migrations**: `uv run manage.py makemigrations` and `uv run manage.py migrate` manage models across all installed apps.
-- **Rust Struct Codegen**: Run `uv run manage.py generate_rust_models` to update PyO3/Rust struct definitions for models in all installed Django apps.
-- **MCP Database Introspection**: The `inspect_db_schema` MCP tool automatically introspects models from all installed apps without manual configuration.
+Create new apps with `uv run manage.py startapp <app_name>` and add them to `INSTALLED_APPS` in `config/settings.py`. Standard `makemigrations` / `migrate`, `manage.py generate_resource <app_label>.<ModelName>`, `manage.py generate_rust_models` (writes `rust_core/crates/app_models/src/models.rs`), and MCP `inspect_db_schema` discover models from all installed apps automatically.

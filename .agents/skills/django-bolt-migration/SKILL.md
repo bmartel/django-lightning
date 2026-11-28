@@ -1,400 +1,133 @@
 ---
 name: django-bolt-migration
-description: Comprehensive playbook for migrating existing web APIs from FastAPI, Django REST Framework (DRF), and Django Ninja to django-bolt for massive performance gains (~60k+ RPS).
+description: Incremental strangler migration playbook for moving existing Django, DRF, Django Ninja, and FastAPI applications onto django-bolt and django-lightning.
 compatibility: Agentic coding assistants building web applications with django-bolt.
 metadata:
   category: migration
-  tags: [migration, fastapi, drf, django-ninja, django-bolt, conversion-playbook]
+  tags: [migration, strangler-pattern, fastapi, drf, django-ninja, django-bolt]
 ---
 
-# Complete Migration Playbook to Django-Bolt
+# Migrating Existing Applications to Django-Bolt & Django-Lightning
 
-This guide provides an exhaustive mapping of concepts, components, data models, authentication guards, dependencies, background tasks, and streaming endpoints from **FastAPI**, **Django REST Framework (DRF)**, and **Django Ninja** to **`django-bolt`**.
+For the full end-to-end migration guide, see [docs/MIGRATING.md](../../../docs/MIGRATING.md). This skill covers the verified strangler workflow and core concept mappings.
 
----
+## Incremental Strangler Migration (Existing Django / DRF / Ninja Projects)
 
-## Key Mental Shifts When Migrating to Django-Bolt
+You do not have to rewrite an application all at once. `django-bolt` can sit in front of an existing Django `URLconf` and forward unmatched requests to Django, DRF, and Django admin unchanged:
 
-1. **Sole Server Engine (`runbolt`)**:
-   - **Never run `uvicorn`, `gunicorn`, `daphne`, or `hypercorn`.**
-   - Development: `uv run manage.py runbolt --dev`
-   - Production: `uv run manage.py runbolt --host 0.0.0.0 --port 8000 --processes 4`
+1. **Install the `django_lightning` package** (which pulls in `django-bolt` and `msgspec`):
+   ```bash
+   uv add django-bolt "django-lightning @ git+https://github.com/bmartel/django-lightning"
+   ```
+   (Or install a release wheel by URL, or run `uv sync` inside a checkout of this repository.)
 
-2. **Ultra-Fast Data Schemas (`msgspec.Struct`)**:
-   - Replace `pydantic.BaseModel` and `drf.serializers.Serializer` with `msgspec.Struct` for request/response payloads (10-20x faster).
-   - Use `django_bolt.serializers.Serializer` for rich field validation (`@field_validator`) and cross-field checks (`@model_validator`).
+2. **Add to `INSTALLED_APPS` and migrate**:
+   Add `"django_bolt"` and `"django_lightning"` to `INSTALLED_APPS` in your settings module, then run:
+   ```bash
+   uv run manage.py migrate
+   ```
 
-3. **Async-First Database Access**:
-   - Replace sync ORM calls with native Django async ORM (`afirst()`, `acreate()`, `aupdate()`, `adelete()`, `acount()`, `aexists()`, `async for`).
+3. **Generate the `BoltAPI` entrypoint (`lightning_init`)**:
+   ```bash
+   uv run manage.py lightning_init
+   ```
+   This writes `api.py` next to your settings module with:
+   - `register_health_routes(api)` (`/health/live`, `/health/ready`, `/health`)
+   - `api.mount_django("/")` at the bottom so every existing Django view, DRF endpoint, and `/admin/` route keeps working under `uv run manage.py runbolt`.
 
----
+4. **Audit the project (`lightning_doctor`)**:
+   ```bash
+   uv run manage.py lightning_doctor
+   # Use --strict in CI or --json for machine-readable output
+   ```
+   `lightning_doctor` checks Django version (>= 6.0), `INSTALLED_APPS`, native extension availability, database pooling (`CONN_MAX_AGE=0` with `OPTIONS["pool"]` or PgBouncer), custom field converters, composite primary keys, sync/async/DRF URL counts, sync-only middleware, and production settings.
 
-## Part 1: Migrating from FastAPI
+5. **Run under `runbolt`**:
+   ```bash
+   uv run manage.py runbolt --dev
+   ```
+   Never serve the project with `uvicorn`, `gunicorn`, `daphne`, or `hypercorn`.
 
-### 1. Concept Equivalence Table
+6. **Port endpoints one at a time (hottest paths first)**:
+   - Scaffold CRUD for an existing migrated model:
+     ```bash
+     uv run manage.py generate_resource app_label.ModelName
+     ```
+     This generates `schemas/<model>.py`, `routes/<model>.py` (using `native_json_response`, `native_object_response`, keyset pagination, and `IsAuthenticated()`), and `tests/test_<model>_api.py`.
+   - Or add individual handlers in `api.py` / route modules using `django_lightning.native.native_json_response(queryset)` for read-heavy querysets.
+   - To share existing Django session logins during transition, configure `SessionAuthentication` in `BOLT_AUTHENTICATION_CLASSES` (or per route with `auth=[SessionAuthentication()]`).
 
-| FastAPI Concept | Django-Bolt Equivalent | Description / Note |
-| --- | --- | --- |
-| `app = FastAPI()` | `api = BoltAPI()` | Native Rust-powered router initialization |
-| `@app.get(...)` | `@api.get(...)` | Same decorator syntax & HTTP verbs |
-| `pydantic.BaseModel` | `msgspec.Struct` | `msgspec` is up to 10-20x faster than Pydantic |
-| `uvicorn main:app` | `uv run manage.py runbolt` | Built-in Rust application server |
-| `Query`, `Path`, `Header`, `Cookie`, `Form`, `File`, `Body` | `django_bolt.param_functions.*` | Identical parameter annotation syntax |
-| `Depends(...)` | `Depends(...)` | Native dependency injection & generator support |
-| `HTTPException` | `django_bolt.exceptions.HTTPException` | Built-in HTTP exception handling |
-| `JSONResponse` | `django_bolt.JSON` / `Response` | Automatic dict serialization or explicit response |
-| `StreamingResponse` | `django_bolt.StreamingResponse` | Chunked streaming & SSE streams |
-| `@app.on_event("startup")` | `@api.on_event("startup")` | Lifecycle event hooks |
-| `/docs` (Swagger / ReDoc) | `/docs` (Scalar UI) | Configured via `OpenAPIConfig(render_plugins=[ScalarRenderPlugin()])` |
+## Concept Equivalence Reference
 
----
+### From Django REST Framework (DRF) / Django Ninja
 
-### 2. Parameter Extraction Comparison
+| Existing Concept | Django-Bolt / Django-Lightning Equivalent |
+| --- | --- |
+| `APIView` / `@api_view` / `NinjaAPI` | `api = BoltAPI()`, `@api.get(...)`, `Router` (`api.include_router(...)`), `api.mount(...)` |
+| `ModelSerializer` / `ninja.Schema` | `msgspec.Struct` or `django_bolt.serializers.Serializer` (`@field_validator`, `@model_validator`) |
+| `Sync ORM` / `sync_to_async` | Async ORM (`afirst`, `acreate`, `aupdate`, `adelete`, `acount`, `aexists`) or `native_json_response` |
+| `permission_classes` / `HttpBearer` | `auth=[JWTAuthentication(...)]` / `SessionAuthentication()`, `guards=[IsAuthenticated(), Requires(...)]`, `Depends(...)` |
+| `APIException` | `django_bolt.exceptions.HTTPException(status_code, detail)` |
+| `APIClient` | `django_bolt.testing.TestClient` / `AsyncTestClient` (use `@pytest.mark.django_db(transaction=True)`) |
 
-#### FastAPI
-```python
-from fastapi import FastAPI, Query, Path, Header, Depends, UploadFile, File
+### From FastAPI
 
-app = FastAPI()
+| FastAPI Concept | Django-Bolt Equivalent |
+| --- | --- |
+| `app = FastAPI()` | `api = BoltAPI(lifespan=...)` (uses `lifespan=` async context manager, not `@app.on_event`) |
+| `pydantic.BaseModel` | `msgspec.Struct` or `django_bolt.serializers.Serializer` |
+| `Query`, `Path`, `Header`, `Cookie`, `Form`, `File`, `Body` | `django_bolt.param_functions.*` with `typing.Annotated[...]` |
+| `Depends(...)` | `Depends(...)` (`django_bolt` / `django_bolt.param_functions`) |
+| `StreamingResponse` | `django_bolt.StreamingResponse` or `django_bolt.EventSourceResponse` |
+| `uvicorn main:app` | `uv run manage.py runbolt --dev` / `--processes N` |
 
+## Example: Ported Authenticated Handler
 
-@app.get("/items/{item_id}")
-async def get_item(
-    item_id: int = Path(..., ge=1),
-    q: str | None = Query(None, min_length=2),
-    x_token: str = Header(...),
-):
-    return {"item_id": item_id, "q": q, "x_token": x_token}
-```
-
-#### Django-Bolt
-```python
-from typing import Annotated
-from django_bolt import BoltAPI, UploadFile
-from django_bolt.param_functions import Query, Path, Header, File
-
-api = BoltAPI()
-
-@api.get("/items/{item_id}")
-async def get_item(
-    item_id: Annotated[int, Path(ge=1)],
-    q: Annotated[str | None, Query(min_length=2)] = None,
-    x_token: Annotated[str, Header(alias="x-token")],
-):
-    return {"item_id": item_id, "q": q, "x_token": x_token}
-```
-
----
-
-### 3. Data Models & Validation (Pydantic -> `msgspec.Struct` / `Serializer`)
-
-#### FastAPI (Pydantic)
-```python
-from pydantic import BaseModel, Field, field_validator
-
-
-class UserCreate(BaseModel):
-    username: str = Field(..., min_length=3)
-    email: str
-
-    @field_validator("email")
-    def validate_email(cls, v):
-        if "@" not in v:
-            raise ValueError("Invalid email")
-        return v.lower()
-```
-
-#### Django-Bolt (`msgspec.Struct` or `Serializer`)
-
-**Option A: High-Performance DTO (`msgspec.Struct`)**
-```python
-import msgspec
-from typing import Annotated
-
-
-class UserCreateDTO(msgspec.Struct):
-    username: Annotated[str, msgspec.Meta(min_length=3)]
-    email: str
-```
-
-**Option B: Custom Validator (`django_bolt.serializers.Serializer`)**
-```python
-from typing import Annotated
-import msgspec
-from django_bolt.serializers import Serializer, field_validator
-
-
-class UserCreateSerializer(Serializer):
-    username: Annotated[str, msgspec.Meta(min_length=3)]
-    email: str
-
-    @field_validator("email")
-    def validate_email(cls, value: str) -> str:
-        if "@" not in value:
-            raise ValueError("Invalid email address format")
-        return value.lower().strip()
-```
-
----
-
-### 4. Dependency Injection & Context Managers
-
-#### FastAPI
-```python
-async def get_db():
-    db = await connect_database()
-    try:
-        yield db
-    finally:
-        await db.close()
-
-
-@app.get("/users")
-async def list_users(db=Depends(get_db)):
-    return await db.fetch_all()
-```
-
-#### Django-Bolt
-```python
-from django_bolt import BoltAPI, Depends
-
-api = BoltAPI()
-
-
-async def get_db():
-    db = await connect_database()
-    try:
-        yield db
-    finally:
-        await db.close()
-
-
-@api.get("/users")
-async def list_users(db=Depends(get_db)):
-    return await db.fetch_all()
-```
-
----
-
-## Part 2: Migrating from Django REST Framework (DRF)
-
-### 1. Concept Equivalence Table
-
-| DRF Concept | Django-Bolt Equivalent | Migration Action |
-| --- | --- | --- |
-| `APIView` / `@api_view(['GET'])` | `@api.get(...)` | Replace view functions/classes with Bolt route decorators |
-| `serializers.Serializer` / `ModelSerializer` | `msgspec.Struct` / `Serializer` | Convert DRF fields to typed Python hints & `msgspec` structs |
-| `request.data` / `request.query_params` | Typed function parameters | Declare typed parameters (`data: UserCreate`, `page: int = 1`) |
-| Sync ORM (`Item.objects.filter(...)`) | Async ORM (`await Item.objects.filter(...).afirst()`) | Replace sync ORM calls with async ORM prefixed methods |
-| `permission_classes = [IsAuthenticated]` | `guards=[IsAuthenticated()]` | Use `@guard` decorators or `guards=[...]` parameter |
-| `authentication_classes = [JWTAuthentication]` | `auth=[JWTAuthentication()]` | Attach auth backends or use `Depends(get_current_user)` |
-| `APIException` / `ValidationError` | `HTTPException(status_code, detail)` | Raise `django_bolt.exceptions.HTTPException` |
-| `APIClient` | `django_bolt.testing.TestClient` | In-memory test client (no network sockets needed) |
-
----
-
-### 2. Complete DRF -> Django-Bolt Endpoint Conversion
-
-#### DRF Implementation
-```python
-# DRF Views & Serializer
-from rest_framework.views import APIView
-from rest_framework.response import Response
-from rest_framework.permissions import IsAuthenticated
-from rest_framework import serializers
-from .models import Item
-
-
-class ItemSerializer(serializers.ModelSerializer):
-    class Meta:
-        model = Item
-        fields = ["id", "name", "price"]
-
-
-class ItemListCreateView(APIView):
-    permission_classes = [IsAuthenticated]
-
-    def get(self, request):
-        items = Item.objects.filter(is_active=True)
-        serializer = ItemSerializer(items, many=True)
-        return Response(serializer.data)
-
-    def post(self, request):
-        serializer = ItemSerializer(data=request.data)
-        serializer.is_valid(raise_exception=True)
-        item = serializer.save(created_by=request.user)
-        return Response(ItemSerializer(item).data, status=201)
-```
-
-#### Django-Bolt Equivalent
 ```python
 import msgspec
 from django_bolt import BoltAPI, Depends
+from django_bolt.auth import IsAuthenticated
 from django_bolt.exceptions import HTTPException
-from app.models import Item
-from app.auth import get_current_user
-from app.guards import IsAuthenticated
+
+from app.auth import jwt_auth, require_user
+from app.models import Tenant
+from django_lightning.native import native_json_response
 
 api = BoltAPI()
 
 
-class ItemIn(msgspec.Struct):
+class TenantIn(msgspec.Struct):
     name: str
-    price: float
+    slug: str
 
 
-class ItemOut(msgspec.Struct):
-    id: int
-    name: str
-    price: float
+@api.get("/api/tenants/fast", auth=[jwt_auth], guards=[IsAuthenticated()])
+async def list_tenants_fast(limit: int = 50):
+    qs = Tenant.objects.order_by("id").values("id", "name", "slug")[: max(1, min(limit, 200))]
+    return await native_json_response(qs)
 
 
-@api.get("/items", response_model=list[ItemOut], guards=[IsAuthenticated()])
-async def list_items():
-    items = []
-    async for item in Item.objects.filter(is_active=True):
-        items.append({"id": item.id, "name": item.name, "price": float(item.price)})
-    return items
-
-
-@api.post("/items", response_model=ItemOut, status_code=201, guards=[IsAuthenticated()])
-async def create_item(payload: ItemIn, current_user: dict = Depends(get_current_user)):
-    item = await Item.objects.acreate(
-        name=payload.name,
-        price=payload.price,
-        created_by_id=int(current_user["sub"]),
-    )
-    return {"id": item.id, "name": item.name, "price": float(item.price)}
+@api.post("/api/tenants/fast", auth=[jwt_auth], status_code=201)
+async def create_tenant_fast(payload: TenantIn, user=Depends(require_user)):
+    if not payload.slug.strip():
+        raise HTTPException(400, "Slug is required")
+    tenant = await Tenant.objects.acreate(name=payload.name.strip(), slug=payload.slug.strip())
+    return {"id": tenant.id, "name": tenant.name, "slug": tenant.slug, "owner_id": user.id}
 ```
 
----
+## Schema & Data Migrations During Rollout
 
-## Part 3: Migrating from Django Ninja
+- **DDL (`makemigrations` / `migrate`)**: Keep schema changes non-blocking and pre-rollout (use `AddIndexConcurrently` with `atomic = False` on large PostgreSQL tables).
+- **Large Data Backfills (`BaseAsyncMigration` + `RunAsyncMigration`)**:
 
-### 1. Concept Equivalence Table
-
-| Django Ninja Concept | Django-Bolt Equivalent | Key Difference |
-| --- | --- | --- |
-| `api = NinjaAPI()` | `api = BoltAPI()` | Bolt uses native Rust router (~60k+ RPS) |
-| `ninja.Schema` | `msgspec.Struct` | `msgspec` is drastically faster and lower memory |
-| `router = Router()` | `sub_api = BoltAPI()` | Bolt supports sub-API composition with `api.mount()` |
-| `HttpBearer` | `Depends(get_current_user)` / `@guard` | Native dependency injection & custom guards |
-| `sync_to_async` wrappers | Native Django Async ORM | Bolt runs natively async, eliminating `sync_to_async` overhead |
-| `UploadedFile` | `UploadFile` | Async streaming file upload support |
-
----
-
-### 2. Django Ninja -> Django-Bolt Conversion Example
-
-#### Django Ninja
 ```python
-from ninja import NinjaAPI, Schema, File, UploadedFile
-from ninja.security import HttpBearer
+from django.db import migrations
 
-api = NinjaAPI()
-
-
-class AuthBearer(HttpBearer):
-    def authenticate(self, request, token):
-        if token == "secret":
-            return token
+from django_lightning.async_migrations import RunAsyncMigration
 
 
-class PayloadSchema(Schema):
-    title: str
-
-
-@api.post("/upload", auth=AuthBearer())
-def upload(request, payload: PayloadSchema, file: UploadedFile = File(...)):
-    return {"title": payload.title, "filename": file.name}
+class Migration(migrations.Migration):
+    atomic = False
+    dependencies = [("django_lightning", "0001_initial")]
+    operations = [RunAsyncMigration("0001_example_backfill", sync=False)]
 ```
-
-#### Django-Bolt Equivalent
-```python
-from typing import Annotated
-import msgspec
-from django_bolt import BoltAPI, Depends, UploadFile
-from django_bolt.param_functions import File
-from app.auth import get_current_user
-
-api = BoltAPI()
-
-
-class PayloadStruct(msgspec.Struct):
-    title: str
-
-
-@api.post("/upload")
-async def upload(
-    payload: PayloadStruct,
-    file: Annotated[UploadFile, File()],
-    user: dict = Depends(get_current_user),
-):
-    content = await file.read()
-    return {"title": payload.title, "filename": file.filename, "size": len(content)}
-```
-
----
-
-## Part 4: Step-by-Step Conversion Strategy
-
-When converting an existing application to `django-lightning` (Django-Bolt):
-
-1. **Initialize Project with `uv`**:
-   Ensure `pyproject.toml` includes `django-bolt` and `bolt-mcp`.
-2. **Setup Custom User Model**:
-   Configure `AUTH_USER_MODEL = "app.User"` in `config/settings.py`.
-3. **Convert Schemas**:
-   Replace `Pydantic` or `DRF Serializers` with `msgspec.Struct` and `django_bolt.serializers.Serializer`.
-4. **Convert Route Handlers**:
-   Annotate handler inputs explicitly with `Query`, `Path`, `Header`, `Form`, `File`, `Body`, or `Depends`.
-5. **Convert Database Access**:
-   Replace blocking ORM calls with `afirst()`, `acreate()`, `aupdate()`, `adelete()`, `acount()`, `aexists()`, and `async for`.
-6. **Replace Server Command**:
-   Run with `uv run manage.py runbolt --dev` locally and `uv run manage.py runbolt --host 0.0.0.0 --port 8000 --processes 4` in production containers.
-7. **Run Verification**:
-   Execute `uv run manage.py check`, `uv run ruff check .`, and `uv run pytest -v`.
-
----
-
-## Part 5: Managing Database Migrations for Zero-Downtime Rollouts
-
-When migrating database schemas and data in production:
-
-1. **Decouple DDL from DML**:
-   - Fast schema changes (DDL) run pre-rollout via `uv run manage.py migrate`.
-   - Long-running data backfills (DML) run post-rollout via `BaseAsyncMigration`.
-
-2. **Concurrent Index Creation (`atomic = False`)**:
-   PostgreSQL `CREATE INDEX CONCURRENTLY` cannot run inside a transaction block. Set `atomic = False` on the migration class:
-   ```python
-   from django.contrib.postgres.operations import AddIndexConcurrently
-   from django.db import migrations, models
-
-
-   class Migration(migrations.Migration):
-       atomic = False
-
-       operations = [
-           AddIndexConcurrently(
-               model_name="user",
-               index=models.Index(fields=["email"], name="user_email_concurrent_idx"),
-           ),
-       ]
-   ```
-
-3. **Integrating Async Migrations into Django Migrations**:
-   Use `RunAsyncMigration("migration_name", sync=False)` to bind an async migration to a standard Django migration file:
-   ```python
-   from django.db import migrations
-   from app.async_migrations.operations import RunAsyncMigration
-
-
-   class Migration(migrations.Migration):
-       dependencies = [("app", "0002_asyncmigration")]
-
-       operations = [
-           RunAsyncMigration("0001_example_backfill", sync=False),
-       ]
-   ```
-

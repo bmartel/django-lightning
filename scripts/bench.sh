@@ -9,17 +9,22 @@
 # Usage:
 #   ./scripts/bench.sh [PATH] [DURATION] [CONNECTIONS]
 #
-#   BENCH_URL=http://127.0.0.1:8000  ./scripts/bench.sh /health 30s 64
+#   BENCH_URL=http://127.0.0.1:8000  ./scripts/bench.sh /health/live 30s 64
 #   AUTH_HEADER="Authorization: Bearer <jwt>" ./scripts/bench.sh /api/native/users
 #
-# Recommended server invocation before benchmarking (release build, no DEBUG):
-#   uv run maturin develop --release
-#   DEBUG=false uv run manage.py runbolt --port 8000 --processes $(nproc || sysctl -n hw.ncpu)
+# Start the server in production mode first; debug mode adds validation and
+# logging that distort the numbers:
+#   DEBUG=0 SECRET_KEY=<random, 32+ chars> DATABASE_URL=postgres://... \
+#     ALLOWED_HOSTS=127.0.0.1,localhost SECURE_SSL_REDIRECT=0 \
+#     uv run manage.py runbolt --port 8000 --processes 4
+#
+# (`uv sync` builds the extension in release mode. On macOS use PostgreSQL, or a
+# single process with SQLite. For a full comparison report use benchmarks/run.py.)
 
 set -eu
 
 BASE_URL="${BENCH_URL:-http://127.0.0.1:8000}"
-TARGET_PATH="${1:-/health}"
+TARGET_PATH="${1:-/health/live}"
 DURATION="${2:-30s}"
 CONNECTIONS="${3:-64}"
 WARMUP="${WARMUP:-5s}"

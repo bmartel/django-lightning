@@ -30,48 +30,11 @@ class User(AbstractUser):
         return self.username
 
 
-class AsyncMigration(models.Model):
-    """Tracks status, batch execution, and progress of non-blocking background data migrations."""
-
-    STATUS_PENDING = "PENDING"
-    STATUS_RUNNING = "RUNNING"
-    STATUS_DEFERRED = "DEFERRED"
-    STATUS_COMPLETED = "COMPLETED"
-    STATUS_FAILED = "FAILED"
-
-    STATUS_CHOICES = [
-        (STATUS_PENDING, "Pending"),
-        (STATUS_RUNNING, "Running"),
-        (STATUS_DEFERRED, "Deferred"),
-        (STATUS_COMPLETED, "Completed"),
-        (STATUS_FAILED, "Failed"),
-    ]
-
-    name = models.CharField(max_length=255, unique=True)
-    status = models.CharField(
-        max_length=20, choices=STATUS_CHOICES, default=STATUS_PENDING, db_index=True
-    )
-    batch_size = models.PositiveIntegerField(default=1000)
-    processed_count = models.PositiveIntegerField(default=0)
-    total_count = models.PositiveIntegerField(default=0)
-    error_message = models.TextField(blank=True, default="")
-    started_at = models.DateTimeField(null=True, blank=True)
-    completed_at = models.DateTimeField(null=True, blank=True)
-    created_at = models.DateTimeField(auto_now_add=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    class Meta:
-        ordering = ["id"]
-
-    def __str__(self):
-        return f"{self.name} [{self.status}] ({self.processed_count}/{self.total_count})"
-
-
 class Tenant(models.Model):
     """Multi-tenancy Tenant model representing a workspace, project, or customer scope."""
 
     name = models.CharField(max_length=255)
-    slug = models.SlugField(max_length=255, unique=True, db_index=True)
+    slug = models.SlugField(max_length=255, unique=True)
     created_at = models.DateTimeField(auto_now_add=True)
     updated_at = models.DateTimeField(auto_now=True)
 
@@ -112,18 +75,26 @@ class TenantMember(models.Model):
 
 
 class APIKey(models.Model):
-    """Authentication API keys for service-to-service and programmatic API access."""
+    """API key for service-to-service and programmatic access.
+
+    Only a keyed hash of the key is stored. Keys are long random strings, so a
+    fast keyed hash (HMAC-SHA-256) is the right tool: it allows a single indexed
+    lookup per request, where a deliberately slow password hash would add
+    hundreds of milliseconds of CPU to every authenticated call for no benefit.
+    """
 
     name = models.CharField(max_length=255)
+    # First characters of the key, shown in listings so a key can be recognized.
     prefix = models.CharField(max_length=16, db_index=True)
     key_hash = models.CharField(max_length=128, unique=True)
     user = models.ForeignKey("app.User", on_delete=models.CASCADE, related_name="api_keys")
-    is_active = models.BooleanField(default=True, db_index=True)
+    is_active = models.BooleanField(default=True)
     expires_at = models.DateTimeField(null=True, blank=True)
     created_at = models.DateTimeField(auto_now_add=True)
 
     class Meta:
         ordering = ["-created_at"]
+        verbose_name = "API key"
 
     def __str__(self):
         return f"APIKey {self.name} ({self.prefix}...)"

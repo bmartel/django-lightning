@@ -2,6 +2,10 @@ apiVersion: autoscaling/v2
 kind: HorizontalPodAutoscaler
 metadata:
   name: django-lightning-hpa
+  namespace: django-lightning
+  labels:
+    app: django-lightning
+    component: api
 spec:
   scaleTargetRef:
     apiVersion: apps/v1
@@ -9,16 +13,30 @@ spec:
     name: django-lightning
   minReplicas: 3
   maxReplicas: 20
+  # Scale on CPU only: Python/Rust RSS does not shrink immediately when traffic drops,
+  # so memory-based scaling prevents scale-down and causes oscillation.
   metrics:
-  - type: Resource
-    resource:
-      name: cpu
-      target:
-        type: Utilization
-        averageUtilization: 75
-  - type: Resource
-    resource:
-      name: memory
-      target:
-        type: Utilization
-        averageUtilization: 80
+    - type: Resource
+      resource:
+        name: cpu
+        target:
+          type: Utilization
+          averageUtilization: 70
+  behavior:
+    scaleUp:
+      stabilizationWindowSeconds: 30
+      policies:
+        - type: Percent
+          value: 100
+          periodSeconds: 60
+        - type: Pods
+          value: 4
+          periodSeconds: 60
+      selectPolicy: Max
+    scaleDown:
+      stabilizationWindowSeconds: 300
+      policies:
+        - type: Percent
+          value: 25
+          periodSeconds: 60
+      selectPolicy: Min

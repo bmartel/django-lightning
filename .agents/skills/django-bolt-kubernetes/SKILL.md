@@ -1,6 +1,6 @@
 ---
 name: django-bolt-kubernetes
-description: Enterprise Kubernetes deployment manifests, HPA, Ingress, cert-manager Let's Encrypt TLS termination, probes, and secret management for django-bolt applications.
+description: Hardened Kubernetes manifests (Kustomize), pre-rollout migration Jobs, CPU-only HPA, Gateway API / Ingress / Caddy exposure, probes, NetworkPolicies, and secret management for django-bolt applications.
 compatibility: Agentic coding assistants building web applications with django-bolt.
 metadata:
   category: kubernetes
@@ -9,73 +9,67 @@ metadata:
 
 # Django-Bolt Kubernetes Infrastructure
 
-## Key Kubernetes Requirements
+## Manifest Layout (`k8s/`)
 
-- **Command Entrypoint**: Container specification must invoke `["python", "manage.py", "runbolt", "--host", "0.0.0.0", "--port", "8000", "--processes", "4"]`.
-- **Health Probes**: Target `/health` for both `livenessProbe` and `readinessProbe`.
-- **Autoscaling (HPA)**: Scale between 3 and 20+ replicas based on CPU (75%) and memory (80%) utilization.
-- **Ingress Timeouts & Streaming**: Configure ingress proxy read/send timeouts to 3600s and disable proxy buffering (`proxy-buffering: "off"`) for SSE and WebSocket support.
-- **SSL / TLS Let's Encrypt**: Use `cert-manager` with `ClusterIssuer` (`letsencrypt-prod`) or deploy the standalone `caddy-ingress.yaml` gateway.
+Production manifests are assembled via Kustomize (`k8s/kustomization.yaml`) in the `django-lightning` namespace (enforcing Pod Security Standards `restricted`):
 
-## Production Ingress with Cert-Manager Let's Encrypt
+- `k8s/deployment.yaml`: API Deployment (`maxUnavailable: 0`; no `replicas`, the HPA owns the count).
+- `k8s/deployment-worker.yaml`: SAQ worker Deployment (`["python", "-m", "saq", "app.tasks.settings"]`).
+- `k8s/migrate/`: overlay with the pre-rollout schema migration Job (`django-lightning-migrate`).
+- `k8s/bootstrap/`: namespace, ServiceAccounts and ConfigMap (applied first; also included by the main kustomization).
+- `k8s/components/image/`: the application image and tag, shared by the workloads and the migration Job.
+- `k8s/bootstrap/configmap.yaml`: Non-sensitive runtime configuration (`DEBUG: "0"`, `WEB_CONCURRENCY`, pool sizes, `LOG_FORMAT: "json"`) with the connection-budget calculation in its header.
+- `k8s/examples/secret.example.yaml`: Secret template (never applied automatically by Kustomize).
+- `k8s/hpa.yaml`: HorizontalPodAutoscaler (`minReplicas: 3`, `maxReplicas: 20`).
+- `k8s/pdb.yaml`: PodDisruptionBudgets for API (`minAvailable: 2`) and worker (`minAvailable: 1`).
+- `k8s/networkpolicy.yaml`: Default-deny `NetworkPolicy` with explicit ingress/egress allow rules.
+- `k8s/service.yaml` & `k8s/bootstrap/serviceaccount.yaml`: `ClusterIP` Service (`80 -> 8000`) and dedicated ServiceAccounts with `automountServiceAccountToken: false`.
+- Exposure (choose one in `k8s/kustomization.yaml`, `ingress.yaml` by default):
+  - `k8s/httproute.yaml`: Gateway API `HTTPRoute` (recommended for new clusters).
+  - `k8s/ingress.yaml` + `k8s/cert-manager-issuer.yaml`: Standard `networking.k8s.io/v1` `Ingress` with `cert-manager` (`ClusterIssuer` `letsencrypt-prod`).
+  - `k8s/caddy-ingress.yaml`: Standalone non-root Caddy LoadBalancer proxy on unprivileged ports `8080`/`8443` with `caddy-data-pvc`.
+- `k8s/dev/`: Local development Kustomize overlay (`kubectl apply -k k8s/dev`, `just k8s-dev`).
 
-```yaml
-apiVersion: cert-manager.io/v1
-kind: ClusterIssuer
-metadata:
-  name: letsencrypt-prod
-spec:
-  acme:
-    server: https://acme-v02.api.letsencrypt.org/directory
-    email: admin@example.com
-    privateKeySecretRef:
-      name: letsencrypt-prod-account-key
-    solvers:
-    - http01:
-        ingress:
-          class: nginx
----
-apiVersion: networking.k8s.io/v1
-kind: Ingress
-metadata:
-  name: django-lightning-ingress
-  annotations:
-    kubernetes.io/ingress.class: nginx
-    cert-manager.io/cluster-issuer: letsencrypt-prod
-    nginx.ingress.kubernetes.io/ssl-redirect: "true"
-    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
-    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
-    nginx.ingress.kubernetes.io/proxy-buffering: "off"
-spec:
-  tls:
-  - hosts:
-    - api.example.com
-    secretName: django-lightning-tls
-  rules:
-  - host: api.example.com
-    http:
-      paths:
-      - path: /
-        pathType: Prefix
-        backend:
-          service:
-            name: django-lightning-service
-            port:
-              number: 80
-```
+## Pod Hardening, Entrypoints & Probes
 
-## Standalone Caddy Gateway Deployment in Kubernetes
+- **Container Security**: `runAsNonRoot: true`, `runAsUser: 10001`, `runAsGroup: 10001`, `readOnlyRootFilesystem: true`, `allowPrivilegeEscalation: false`, `capabilities: drop: ["ALL"]`, `seccompProfile: RuntimeDefault`, with an `emptyDir` mounted at `/tmp`.
+- **API Command**: `["sh", "-c", "exec python manage.py runbolt --host 0.0.0.0 --port 8000 --processes \"${WEB_CONCURRENCY:-4}\""]`.
+- **Health Probes**:
+  - `startupProbe` and `livenessProbe`: `GET /health/live` (process-only, no DB/cache check).
+  - `readinessProbe`: `GET /health/ready` (returns `503` when DB is unreachable, taking the pod out of service rotation without restarting it).
+- **Autoscaling (`k8s/hpa.yaml`)**: Scales on **CPU only** (`averageUtilization: 70`). Memory-based scaling is intentionally omitted because Python/Rust RSS does not drop immediately after traffic spikes, which would prevent scale-down and cause oscillation.
 
-For setups without external Ingress Controllers, apply `k8s/caddy-ingress.yaml` to run Caddy directly as a Kubernetes LoadBalancer proxy with persistent TLS storage via PVC (`caddy-data-pvc`).
+## Deployment & Zero-Downtime Migration Workflow
 
-## Zero-Downtime Migration Strategy in Kubernetes
+1. **Bootstrap, then create the Secret** (first deployment only; see `k8s/examples/secret.example.yaml`):
+   ```bash
+   kubectl apply -k k8s/bootstrap
+   kubectl -n django-lightning create secret generic django-lightning-secret \
+     --from-literal=SECRET_KEY="$(python3 -c 'import secrets; print(secrets.token_urlsafe(64))')" \
+     --from-literal=DATABASE_URL="postgres://APP_USER:APP_PASSWORD@postgres-service:5432/lightningdb" \
+     --from-literal=REDIS_URL="redis://redis-service:6379/0"
+   ```
 
-1. **Pre-rollout Synchronous DDL Schema Migration**:
-   - Run the dedicated Kubernetes Migration Job before triggering deployment updates:
-     `kubectl apply -f k8s/job-migration.yaml`
-2. **Rolling Update Deployment**:
-   - Apply deployment changes with zero unavailable pods (`maxUnavailable: 0`):
-     `kubectl apply -f k8s/deployment.yaml`
-3. **Post-rollout Asynchronous DML Data Migration**:
-   - Enqueue background data backfills via SAQ background worker:
-     `uv run manage.py async_migrate --enqueue <migration_name>`
+2. **Run pre-rollout schema migrations** with the same image as the deployments
+   (set it once in `k8s/components/image/kustomization.yaml`). A Job's pod template is
+   immutable, so the previous run is removed first:
+   ```bash
+   kubectl -n django-lightning delete job django-lightning-migrate --ignore-not-found
+   kubectl apply -k k8s/migrate
+   kubectl -n django-lightning wait --for=condition=complete --timeout=300s job/django-lightning-migrate
+   ```
+   (Or run `just k8s-migrate`.)
+
+3. **Apply Manifests via Kustomize**:
+   ```bash
+   kubectl apply -f k8s/cert-manager-issuer.yaml
+   kubectl apply -k k8s
+   ```
+   Shortcuts in `justfile`: `just k8s-bootstrap`, `just k8s-migrate`, `just k8s-apply`, `just k8s-apply-caddy`, `just k8s-apply-gateway`, `just k8s-dev`, `just k8s-validate`, `just k8s-delete`.
+
+4. **Enqueue Post-Rollout Async Data Migrations**:
+   Because `uv` is not present in the `runner` image, invoke `python manage.py` directly inside a running pod:
+   ```bash
+   kubectl -n django-lightning exec deploy/django-lightning -- \
+     python manage.py async_migrate --enqueue <migration_name>
+   ```

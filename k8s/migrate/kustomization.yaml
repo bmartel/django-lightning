@@ -1,0 +1,15 @@
+# Schema migrations as a one-off Job, using the same image as the deployments:
+#
+#   kubectl -n django-lightning delete job django-lightning-migrate --ignore-not-found
+#   kubectl apply -k k8s/migrate
+#   kubectl -n django-lightning wait --for=condition=complete --timeout=300s job/django-lightning-migrate
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+
+namespace: django-lightning
+
+resources:
+  - job-migration.yaml
+
+components:
+  - ../components/image

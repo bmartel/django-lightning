@@ -4,15 +4,14 @@ metadata:
   name: letsencrypt-prod
 spec:
   acme:
-    # Production Let's Encrypt ACME server
     server: https://acme-v02.api.letsencrypt.org/directory
     email: admin@example.com
     privateKeySecretRef:
       name: letsencrypt-prod-account-key
     solvers:
-    - http01:
-        ingress:
-          class: nginx
+      - http01:
+          ingress:
+            ingressClassName: nginx
 ---
 apiVersion: cert-manager.io/v1
 kind: ClusterIssuer
@@ -20,12 +19,11 @@ metadata:
   name: letsencrypt-staging
 spec:
   acme:
-    # Staging Let's Encrypt ACME server (for testing rate limits)
     server: https://acme-staging-v02.api.letsencrypt.org/directory
     email: admin@example.com
     privateKeySecretRef:
       name: letsencrypt-staging-account-key
     solvers:
-    - http01:
-        ingress:
-          class: nginx
+      - http01:
+          ingress:
+            ingressClassName: nginx

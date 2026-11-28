@@ -1,22 +1,28 @@
 # Production Caddyfile for django-lightning
-# Automatic HTTPS via Let's Encrypt / ZeroSSL with security hardening and real-time streaming support
+# Automatic HTTPS via Let's Encrypt / ZeroSSL with security hardening and streaming support.
 
 {
-	# Email for Let's Encrypt / ZeroSSL expiry notifications
 	email {$LETSENCRYPT_EMAIL:admin@example.com}
-	
-	# HTTP/3 (QUIC) and HTTP/2 enabled by default
+	admin off
+
 	servers {
-		trusted_proxies static private_ranges
+		# No `trusted_proxies`: this Caddy is the edge, so X-Forwarded-* sent by a
+		# client is discarded and replaced with the real peer address. Add the CIDR
+		# of a load balancer here only if one terminates connections in front.
+		timeouts {
+			read_body 30s
+			read_header 10s
+			write 120s
+			idle 120s
+		}
 	}
 }
 
 {$DOMAIN:localhost} {
-	# Automatic HTTP -> HTTPS redirect enabled by default in Caddy
-
-	# Security Headers Hardening
+	# Security headers (API responses and proxy-level defense in depth)
 	header {
-		Strict-Transport-Security "max-age=31536000; includeSubDomains; preload"
+		# HSTS is set by the application (SECURE_HSTS_SECONDS / SECURE_HSTS_PRELOAD),
+		# so there is one policy and it can be rolled out gradually.
 		X-Content-Type-Options "nosniff"
 		X-Frame-Options "DENY"
 		Referrer-Policy "strict-origin-when-cross-origin"
@@ -24,22 +30,25 @@
 		-Server
 	}
 
-	# Compression for maximum performance
 	encode zstd gzip
 
-	# High-performance reverse proxy to django-bolt container
-	reverse_proxy web:8000 {
-		# Enable instant unbuffered streaming for WebSockets & Server-Sent Events (SSE)
-		flush_interval -1
-
-		# Real IP and host headers
-		header_up Host {host}
-		header_up X-Real-IP {remote_host}
-		header_up X-Forwarded-For {remote_host}
-		header_up X-Forwarded-Proto {scheme}
+	# Match BOLT_MAX_UPLOAD_SIZE (10 MiB) in config/settings.py
+	request_body {
+		max_size 10MB
 	}
 
-	# Reverse proxy health check endpoint
+	# Caddy sets X-Forwarded-For, X-Forwarded-Proto, and X-Forwarded-Host
+	# automatically and preserves the incoming Host header.
+	reverse_proxy web:8000 {
+		# Instant unbuffered streaming for WebSockets & Server-Sent Events (SSE)
+		flush_interval -1
+
+		transport http {
+			dial_timeout 5s
+			response_header_timeout 30s
+		}
+	}
+
 	handle /proxy-health {
 		respond "OK" 200
 	}

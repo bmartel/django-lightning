@@ -1,29 +1,68 @@
 import asyncio
 
+from django.conf import settings
 from django.contrib.auth import get_user_model
-from django.contrib.auth.hashers import make_password
+from django.contrib.auth.hashers import check_password, make_password
 from django.contrib.auth.password_validation import validate_password
 from django.core.exceptions import ValidationError
 from django.db import IntegrityError
-from django_bolt import BoltAPI, Depends
+from django_bolt import BoltAPI, Depends, rate_limit
 from django_bolt.exceptions import HTTPException
 
-from app.auth import create_token, get_current_user
-from app.schemas.auth import LoginIn, TokenOut, UserCreate, UserOut, UserUpdateIn
+from app.auth import (
+    create_refresh_token,
+    create_token,
+    jwt_auth,
+    require_user,
+    user_from_refresh_token,
+)
+from app.schemas.auth import LoginIn, RefreshIn, TokenOut, UserCreate, UserOut, UserUpdateIn
 
 User = get_user_model()
 
+# A valid hash of a random password, verified against when the username is
+# unknown so the response time does not reveal whether an account exists.
+_DUMMY_PASSWORD_HASH: str | None = None
+
+
+def _dummy_hash() -> str:
+    global _DUMMY_PASSWORD_HASH
+    if _DUMMY_PASSWORD_HASH is None:
+        _DUMMY_PASSWORD_HASH = make_password("timing-equalization-only")
+    return _DUMMY_PASSWORD_HASH
+
 
 def _verify_password(user, raw_password: str) -> bool:
-    """Verify a password, running a dummy hash for unknown users to equalize timing."""
     if user is None:
-        # Burn comparable CPU so login timing doesn't reveal whether the user exists.
-        make_password(raw_password)
+        check_password(raw_password, _dummy_hash())
         return False
+    # Also upgrades the stored hash when the preferred hasher has changed.
     return user.check_password(raw_password)
 
 
+def _user_out(user) -> UserOut:
+    return UserOut(
+        id=user.id,
+        username=user.username,
+        email=user.email,
+        bio=user.bio,
+        avatar_url=user.avatar_url,
+        is_staff=user.is_staff,
+    )
+
+
+def _token_out(user) -> TokenOut:
+    return TokenOut(
+        access_token=create_token(user),
+        refresh_token=create_refresh_token(user),
+        expires_in=settings.JWT_ACCESS_TTL_SECONDS,
+    )
+
+
 def register_auth_routes(api: BoltAPI):
+    # Credential endpoints are rate limited per client IP in Rust, before any
+    # Python runs. Password hashing is deliberately expensive, so an unthrottled
+    # login or sign-up endpoint is both a brute-force and a CPU-exhaustion target.
     @api.post(
         "/api/auth/register",
         response_model=UserOut,
@@ -31,17 +70,21 @@ def register_auth_routes(api: BoltAPI):
         tags=["Authentication"],
         summary="Register a new user account",
     )
+    @rate_limit(rps=2, burst=10, key="ip")
     async def register(data: UserCreate):
-        # Enforce Django's configured password validators (common-password, numeric-only,
-        # user-attribute similarity, min length) — msgspec only checked the length bound.
+        if not settings.ALLOW_REGISTRATION:
+            raise HTTPException(403, "Registration is disabled.")
+
+        # Django's configured password validators (common passwords, similarity to
+        # the username/email, numeric-only) go beyond the schema's length bounds.
         candidate = User(username=data.username, email=data.email)
         try:
             await asyncio.to_thread(validate_password, data.password, candidate)
         except ValidationError as exc:
-            raise HTTPException(400, "; ".join(exc.messages))
+            raise HTTPException(400, "; ".join(exc.messages)) from None
 
-        # Hash off the event loop, then create the row in a single write so a crash can't
-        # leave an account with an empty password. A unique-constraint race surfaces as 400.
+        # Hash off the event loop, then create the row in a single write so a crash
+        # cannot leave an account without a password. A uniqueness race is a 400.
         password_hash = await asyncio.to_thread(make_password, data.password)
         try:
             user = await User.objects.acreate(
@@ -52,80 +95,63 @@ def register_auth_routes(api: BoltAPI):
                 avatar_url=data.avatar_url,
             )
         except IntegrityError:
-            raise HTTPException(400, "Username or email already registered")
+            raise HTTPException(400, "Username or email already registered") from None
 
-        return {
-            "id": user.id,
-            "username": user.username,
-            "email": user.email,
-            "bio": user.bio,
-            "avatar_url": user.avatar_url,
-            "is_staff": user.is_staff,
-        }
+        return _user_out(user)
 
     @api.post(
         "/api/auth/login",
         response_model=TokenOut,
         tags=["Authentication"],
-        summary="Authenticate user and receive JWT access token",
+        summary="Exchange credentials for access and refresh tokens",
     )
+    @rate_limit(rps=5, burst=10, key="ip")
     async def login(credentials: LoginIn):
         user = await User.objects.filter(username=credentials.username).afirst()
-        # Verify the PBKDF2 hash off the event loop. Always run a check (even for an
-        # unknown user) to avoid leaking account existence via response timing.
         valid = await asyncio.to_thread(_verify_password, user, credentials.password)
-        if not valid:
+        # Deactivated accounts fail exactly like wrong credentials.
+        if user is None or not valid or not user.is_active:
             raise HTTPException(401, "Invalid username or password")
+        return _token_out(user)
 
-        token = create_token(user)
-        return {"access_token": token, "token_type": "bearer"}
+    @api.post(
+        "/api/auth/refresh",
+        response_model=TokenOut,
+        tags=["Authentication"],
+        summary="Exchange a refresh token for a new token pair",
+    )
+    @rate_limit(rps=5, burst=20, key="ip")
+    async def refresh(payload: RefreshIn):
+        user = await user_from_refresh_token(payload.refresh_token)
+        return _token_out(user)
 
     @api.get(
         "/api/auth/me",
         response_model=UserOut,
+        auth=[jwt_auth],
         tags=["Authentication"],
-        summary="Get authenticated user profile",
+        summary="Get the authenticated user's profile",
     )
-    async def get_me(current_user: dict = Depends(get_current_user)):
-        user = await User.objects.filter(id=int(current_user["sub"])).afirst()
-        if not user:
-            raise HTTPException(404, "User profile not found")
-
-        return {
-            "id": user.id,
-            "username": user.username,
-            "email": user.email,
-            "bio": user.bio,
-            "avatar_url": user.avatar_url,
-            "is_staff": user.is_staff,
-        }
+    async def get_me(user=Depends(require_user)):
+        return _user_out(user)
 
     @api.patch(
         "/api/auth/me",
         response_model=UserOut,
+        auth=[jwt_auth],
         tags=["Authentication"],
-        summary="Update authenticated user profile",
+        summary="Update the authenticated user's profile",
     )
-    async def update_me(
-        payload: UserUpdateIn,
-        current_user: dict = Depends(get_current_user),
-    ):
-        user = await User.objects.filter(id=int(current_user["sub"])).afirst()
-        if not user:
-            raise HTTPException(404, "User profile not found")
-
+    async def update_me(payload: UserUpdateIn, user=Depends(require_user)):
+        changed = []
         if payload.bio is not None:
             user.bio = payload.bio
+            changed.append("bio")
         if payload.avatar_url is not None:
             user.avatar_url = payload.avatar_url
-
-        await user.asave()
-
-        return {
-            "id": user.id,
-            "username": user.username,
-            "email": user.email,
-            "bio": user.bio,
-            "avatar_url": user.avatar_url,
-            "is_staff": user.is_staff,
-        }
+            changed.append("avatar_url")
+        if changed:
+            # Write only the edited columns so a concurrent change to another
+            # field (e.g. a password reset) is not overwritten with stale data.
+            await user.asave(update_fields=[*changed, "updated_at"])
+        return _user_out(user)

@@ -1,5 +1,1 @@
-"""
-django-lightning Application Package.
-"""
-
-__version__ = "1.5.0"
+"""Starter application: users, tenants, API keys and the project's API routes."""

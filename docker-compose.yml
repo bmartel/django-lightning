@@ -1,21 +1,22 @@
-version: "3.8"
-
 services:
   migrate:
     build:
       context: .
       dockerfile: Dockerfile
       target: dev
-    command: uv run manage.py migrate --noinput
+    init: true
+    command: uv run --no-sync manage.py migrate --noinput
     volumes:
-      - .:/app
-      - /app/.venv
-      - cargo_cache:/root/.cargo
+      - ./app:/app/app
+      - ./config:/app/config
+      # >>> rust
+      - cargo_cache:/usr/local/cargo/registry
       - cargo_target:/app/rust_core/target
+      # <<< rust
     environment:
       - DEBUG=1
-      - SECRET_KEY=dev-secret-key-change-in-production-1234567890
       - DATABASE_URL=postgres://lightning:lightningpass@db:5432/lightningdb
+      - ALLOWED_HOSTS=localhost,127.0.0.1,[::1],web
     depends_on:
       db:
         condition: service_healthy
@@ -25,58 +26,80 @@ services:
       context: .
       dockerfile: Dockerfile
       target: dev
-    command: sh -c "uv run maturin develop && uv run manage.py runbolt --host 0.0.0.0 --port 8000 --dev"
+    init: true
+    command: uv run --no-sync manage.py runbolt --host 0.0.0.0 --port 8000 --dev
     volumes:
-      - .:/app
-      - /app/.venv
-      - cargo_cache:/root/.cargo
+      - ./app:/app/app
+      - ./config:/app/config
+      - ./tests:/app/tests
+      # >>> rust
+      - cargo_cache:/usr/local/cargo/registry
       - cargo_target:/app/rust_core/target
+      # <<< rust
     ports:
-      - "8000:8000"
+      - "127.0.0.1:8000:8000"
     environment:
       - DEBUG=1
-      - SECRET_KEY=dev-secret-key-change-in-production-1234567890
       - DATABASE_URL=postgres://lightning:lightningpass@db:5432/lightningdb
       - REDIS_URL=redis://redis:6379/0
-      - ALLOWED_HOSTS=*
+      - USE_REDIS_CACHE=1
+      - ALLOWED_HOSTS=localhost,127.0.0.1,[::1],web
+      - TRUSTED_PROXIES=172.16.0.0/12,10.0.0.0/8,192.168.0.0/16
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health/live', timeout=2).read()"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 15s
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   worker:
     build:
       context: .
       dockerfile: Dockerfile
       target: dev
-    command: sh -c "uv run saq app.tasks.settings"
+    init: true
+    command: uv run --no-sync saq app.tasks.settings
+    # The image's HTTP health check does not apply to the worker.
+    healthcheck:
+      disable: true
     volumes:
-      - .:/app
-      - /app/.venv
-      - cargo_cache:/root/.cargo
+      - ./app:/app/app
+      - ./config:/app/config
+      # >>> rust
+      - cargo_cache:/usr/local/cargo/registry
       - cargo_target:/app/rust_core/target
+      # <<< rust
     environment:
       - DEBUG=1
-      - SECRET_KEY=dev-secret-key-change-in-production-1234567890
       - DATABASE_URL=postgres://lightning:lightningpass@db:5432/lightningdb
       - REDIS_URL=redis://redis:6379/0
+      - ALLOWED_HOSTS=localhost,127.0.0.1,[::1],web
     depends_on:
       db:
         condition: service_healthy
       redis:
         condition: service_healthy
+      migrate:
+        condition: service_completed_successfully
 
   db:
-    image: postgres:16-alpine
+    image: postgres:18.7-alpine@sha256:0115267ab5a509022df9319c77be365cef335adb71556c75f60f5360ee247e71
     environment:
       POSTGRES_USER: lightning
       POSTGRES_PASSWORD: lightningpass
       POSTGRES_DB: lightningdb
     ports:
-      - "5432:5432"
+      - "127.0.0.1:5432:5432"
     volumes:
-      - postgres_data:/var/lib/postgresql/data
+      # Postgres 18 stores cluster data under /var/lib/postgresql/<major>/docker
+      - postgres_data:/var/lib/postgresql
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U lightning -d lightningdb"]
       interval: 5s
@@ -84,9 +107,9 @@ services:
       retries: 5
 
   redis:
-    image: redis:7-alpine
+    image: redis:8.12.0-alpine@sha256:5af80107c1eeecb484a2269b80a26d12bfa6521787da4663bd9f19f60a163483
     ports:
-      - "6379:6379"
+      - "127.0.0.1:6379:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -94,15 +117,19 @@ services:
       retries: 5
 
   caddy:
-    image: caddy:2-alpine
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    init: true
     ports:
-      - "80:80"
+      - "127.0.0.1:80:80"
     volumes:
       - ./Caddyfile:/etc/caddy/Caddyfile:ro
     depends_on:
-      - web
+      web:
+        condition: service_healthy
 
 volumes:
   postgres_data:
+  # >>> rust
   cargo_cache:
   cargo_target:
+  # <<< rust

@@ -8,19 +8,21 @@ from django_bolt import (
     TimingMiddleware,
 )
 
-from app.middleware import LatencyBudgetMiddleware
+import django_lightning
 from app.routes.auth import register_auth_routes
-from app.routes.health import register_health_routes
-from app.routes.mcp_server import setup_mcp_server
 from app.routes.native import register_native_routes
 from app.routes.realtime import register_realtime_routes
 from app.routes.tenants import register_tenant_routes
+from app.tasks import MCP_ENQUEUEABLE_JOBS, queue
+from django_lightning.health import register_health_routes
+from django_lightning.mcp import setup_mcp_server
+from django_lightning.middleware import LatencyBudgetMiddleware
 
-DEBUG = getattr(settings, "DEBUG", False)
+DEBUG = settings.DEBUG
 
-# Initialize high-performance BoltAPI instance.
-# Response validation and verbose timing/logging middleware are development
-# diagnostics: they add per-request cost, so they are enabled only in DEBUG.
+# Response validation, verbose timing/logging middleware and the interactive API
+# docs are development diagnostics: they add per-request cost or expose the API
+# surface, so they are only enabled in DEBUG.
 api = BoltAPI(
     prefix="",
     trailing_slash="strip",
@@ -33,25 +35,19 @@ api = BoltAPI(
     ],
     openapi_config=OpenAPIConfig(
         title="Django Lightning API",
-        version="1.0.0",
-        description=(
-            "High-performance Django-Bolt API with WebSockets, SSE, MCP server, "
-            "and Native Rust interop"
-        ),
+        version=django_lightning.__version__,
+        description="High-performance Django API built on django-bolt and django-lightning.",
         path="/docs",
         render_plugins=[ScalarRenderPlugin()],
-        enabled=getattr(settings, "DEBUG", False),
+        enabled=DEBUG,
     ),
 )
 
-# Register route modules
 register_health_routes(api)
 register_auth_routes(api)
 register_tenant_routes(api)
 register_realtime_routes(api)
 register_native_routes(api)
 
-
-# Mount MCP (Model Context Protocol) Server at /mcp ONLY in development (DEBUG=True)
-if getattr(settings, "ENABLE_MCP_SERVER", False):
-    setup_mcp_server(api)
+# Developer MCP server at /mcp. A no-op unless DEBUG and ENABLE_MCP_SERVER are on.
+setup_mcp_server(api, queue=queue, enqueueable_jobs=MCP_ENQUEUEABLE_JOBS)

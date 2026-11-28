@@ -2,11 +2,18 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: django-lightning-worker
+  namespace: django-lightning
   labels:
     app: django-lightning
     component: worker
 spec:
   replicas: 2
+  revisionHistoryLimit: 5
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app: django-lightning
@@ -17,44 +24,81 @@ spec:
         app: django-lightning
         component: worker
     spec:
+      serviceAccountName: django-lightning-worker
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 60
       securityContext:
         runAsNonRoot: true
-        runAsUser: 999
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              app: django-lightning
+              component: worker
       affinity:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
-          - weight: 100
-            podAffinityTerm:
-              labelSelector:
-                matchExpressions:
-                - key: app
-                  operator: In
-                  values:
-                  - django-lightning
-              topologyKey: kubernetes.io/hostname
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    app: django-lightning
+                    component: worker
+                topologyKey: kubernetes.io/hostname
       containers:
-      - name: worker
-        image: django-lightning:v1.0.0
-        imagePullPolicy: IfNotPresent
-        securityContext:
-          readOnlyRootFilesystem: true
-          allowPrivilegeEscalation: false
-        command: ["python", "-m", "saq", "app.tasks.settings"]
-        envFrom:
-        - configMapRef:
-            name: django-lightning-config
-        - secretRef:
-            name: django-lightning-secret
-        resources:
-          limits:
-            cpu: "500m"
-            memory: "512Mi"
-          requests:
-            cpu: "100m"
-            memory: "128Mi"
-        volumeMounts:
-        - mountPath: /tmp
-          name: tmp-volume
+        - name: worker
+          # Override tag/digest per release via kustomization.yaml `images:`.
+          image: ghcr.io/bmartel/django-lightning
+          imagePullPolicy: Always
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          command: ["python", "-m", "saq", "app.tasks.settings"]
+          envFrom:
+            - configMapRef:
+                name: django-lightning-config
+            - secretRef:
+                name: django-lightning-secret
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "256Mi"
+            limits:
+              cpu: "500m"
+              memory: "256Mi"
+          livenessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - "import pathlib; assert 'saq' in pathlib.Path('/proc/1/cmdline').read_text(errors='ignore')"
+            initialDelaySeconds: 10
+            periodSeconds: 20
+            timeoutSeconds: 3
+          readinessProbe:
+            exec:
+              command:
+                - python
+                - -c
+                - "import os, socket, urllib.parse; u = urllib.parse.urlparse(os.environ['REDIS_URL']); socket.create_connection((u.hostname, u.port or 6379), timeout=2).close()"
+            initialDelaySeconds: 5
+            periodSeconds: 10
+            timeoutSeconds: 3
+          volumeMounts:
+            - mountPath: /tmp
+              name: tmp-volume
       volumes:
-      - name: tmp-volume
-        emptyDir: {}
+        - name: tmp-volume
+          emptyDir:
+            sizeLimit: 64Mi

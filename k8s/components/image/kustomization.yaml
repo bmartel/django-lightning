@@ -1,0 +1,13 @@
+# The application image, in one place. Every overlay that runs application code
+# (k8s, k8s/migrate) includes this component, so migrations and the deployments
+# can never run different versions.
+#
+# Point `newName` at your registry and pin `newTag` to an immutable tag, or use
+# `digest:` instead. The release workflow publishes ghcr.io/<owner>/<repo>:<version>.
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+
+images:
+  - name: ghcr.io/bmartel/django-lightning
+    newName: ghcr.io/bmartel/django-lightning
+    newTag: "1.5.0"

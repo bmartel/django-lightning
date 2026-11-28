@@ -2,10 +2,17 @@ apiVersion: apps/v1
 kind: Deployment
 metadata:
   name: django-lightning-dev
+  namespace: django-lightning-dev
   labels:
     app: django-lightning-dev
 spec:
   replicas: 1
+  revisionHistoryLimit: 2
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 1
+      maxUnavailable: 0
   selector:
     matchLabels:
       app: django-lightning-dev
@@ -14,40 +21,71 @@ spec:
       labels:
         app: django-lightning-dev
     spec:
+      serviceAccountName: django-lightning-dev
+      automountServiceAccountToken: false
+      terminationGracePeriodSeconds: 15
       securityContext:
         runAsNonRoot: true
-        runAsUser: 999
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
       containers:
-      - name: api
-        image: django-lightning:v1.0.0
-        imagePullPolicy: Never
-        securityContext:
-          readOnlyRootFilesystem: true
-          allowPrivilegeEscalation: false
-        command: ["uv", "run", "manage.py", "runbolt", "--host", "0.0.0.0", "--port", "8000", "--dev"]
-        ports:
-        - containerPort: 8000
-          name: http
-        env:
-        - name: DEBUG
-          value: "1"
-        - name: ALLOWED_HOSTS
-          value: "*"
-        envFrom:
-        - configMapRef:
-            name: django-lightning-config
-        - secretRef:
-            name: django-lightning-secret
-        resources:
-          limits:
-            cpu: "500m"
-            memory: "512Mi"
-          requests:
-            cpu: "100m"
-            memory: "128Mi"
-        volumeMounts:
-        - mountPath: /tmp
-          name: tmp-volume
+        - name: api
+          image: django-lightning:dev
+          imagePullPolicy: IfNotPresent
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+            seccompProfile:
+              type: RuntimeDefault
+          command: ["python", "manage.py", "runbolt", "--host", "0.0.0.0", "--port", "8000", "--dev"]
+          ports:
+            - containerPort: 8000
+              name: http
+              protocol: TCP
+          env:
+            - name: DEBUG
+              value: "1"
+            - name: ALLOWED_HOSTS
+              value: "localhost,127.0.0.1,[::1]"
+            - name: DATABASE_URL
+              value: "sqlite:////tmp/dev.sqlite3"
+            - name: HOME
+              value: "/tmp"
+          resources:
+            requests:
+              cpu: "100m"
+              memory: "512Mi"
+            limits:
+              cpu: "500m"
+              memory: "512Mi"
+          startupProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+            failureThreshold: 12
+          livenessProbe:
+            httpGet:
+              path: /health/live
+              port: http
+            periodSeconds: 15
+            timeoutSeconds: 2
+          readinessProbe:
+            httpGet:
+              path: /health/ready
+              port: http
+            periodSeconds: 5
+            timeoutSeconds: 2
+          volumeMounts:
+            - mountPath: /tmp
+              name: tmp-volume
       volumes:
-      - name: tmp-volume
-        emptyDir: {}
+        - name: tmp-volume
+          emptyDir:
+            sizeLimit: 128Mi

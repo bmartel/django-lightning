@@ -13,7 +13,7 @@ index without taking an exclusive table lock.
 
 from django.db import migrations, models
 
-from app.async_migrations.operations import RunAsyncMigration
+from django_lightning.async_migrations.operations import RunAsyncMigration
 
 
 class Migration(migrations.Migration):

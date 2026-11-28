@@ -2,14 +2,17 @@ apiVersion: v1
 kind: Service
 metadata:
   name: django-lightning-service
+  namespace: django-lightning
   labels:
     app: django-lightning
+    component: api
 spec:
   type: ClusterIP
   ports:
-  - port: 80
-    targetPort: 8000
-    protocol: TCP
-    name: http
+    - port: 80
+      targetPort: http
+      protocol: TCP
+      name: http
   selector:
     app: django-lightning
+    component: api
