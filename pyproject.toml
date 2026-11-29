@@ -180,6 +180,5 @@ assets = [
     "k8s/migrate/job-migration.yaml",
 ]
 branch = "main"
-upload_to_pypi = false
 upload_to_release = true
 # <<< template-only
