@@ -1,4 +1,4 @@
-name: Release CLI & Python Package Assets
+name: Release CLI & Container Image
 
 on:
   push:
@@ -10,8 +10,8 @@ permissions: {}
 jobs:
   publish-crates-io:
     name: Publish create-django-bolt to Crates.io
-    # A crates.io release cannot be withdrawn; publish only once everything built.
-    needs: [build-binaries, build-wheels, build-sdist]
+    # A crates.io release cannot be withdrawn; publish only once the binaries built.
+    needs: [build-binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -95,92 +95,9 @@ jobs:
           name: ${{ matrix.asset_name }}
           path: cli/${{ matrix.asset_name }}
 
-  build-wheels:
-    name: Build Python Wheel (${{ matrix.os }} / ${{ matrix.target }} / ${{ matrix.manylinux || 'native' }})
-    runs-on: ${{ matrix.os }}
-    permissions:
-      contents: read
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - os: ubuntu-latest
-            target: x86_64
-            manylinux: auto
-          # Native ARM runner: the manylinux cross image cannot assemble the
-          # `ring` crate (TLS for the query engine) for aarch64.
-          - os: ubuntu-24.04-arm
-            target: aarch64
-            manylinux: auto
-          - os: ubuntu-latest
-            target: x86_64
-            manylinux: musllinux_1_2
-          - os: ubuntu-latest
-            target: aarch64
-            manylinux: musllinux_1_2
-          - os: macos-latest
-            target: aarch64-apple-darwin
-            manylinux: ""
-          - os: macos-latest
-            target: x86_64-apple-darwin
-            manylinux: ""
-          - os: windows-latest
-            target: x86_64
-            manylinux: ""
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Set up QEMU for Linux cross builds
-        if: matrix.os == 'ubuntu-latest' && matrix.target == 'aarch64'
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-
-      - name: Set up Python 3.13
-        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
-        with:
-          python-version: "3.13"
-
-      - name: Build abi3 wheel
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          target: ${{ matrix.target }}
-          manylinux: ${{ matrix.manylinux }}
-          # The action runs `maturin <command> <args>` with command defaulting to
-          # `build`, so only flags belong here.
-          args: --release --out dist
-
-      - name: Upload wheel artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: wheel-${{ matrix.os }}-${{ matrix.target }}-${{ matrix.manylinux || 'native' }}
-          path: dist/*.whl
-
-  build-sdist:
-    name: Build Source Distribution (sdist)
-    runs-on: ubuntu-latest
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-
-      - name: Build sdist
-        uses: PyO3/maturin-action@e83996d129638aa358a18fbd1dfb82f0b0fb5d3b # v1.51.0
-        with:
-          command: sdist
-          args: --out dist
-
-      - name: Upload sdist artifact
-        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        with:
-          name: sdist
-          path: dist/*.tar.gz
-
   publish-github-release:
     name: Publish GitHub Release & Provenance
-    needs: [build-binaries, build-wheels, build-sdist]
+    needs: [build-binaries]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -264,27 +181,3 @@ jobs:
           subject-name: ${{ env.IMAGE }}
           subject-digest: ${{ steps.push.outputs.digest }}
           push-to-registry: true
-
-  # Disabled by default: the PyPI package name `django-lightning` is already owned
-  # by an unrelated project. Choose a unique distribution name in pyproject.toml,
-  # configure PyPI Trusted Publishing, and set repository variable
-  # ENABLE_PYPI_PUBLISH=true before enabling this job.
-  publish-pypi:
-    name: Publish Python Distributions to PyPI
-    needs: [publish-github-release]
-    if: vars.ENABLE_PYPI_PUBLISH == 'true'
-    runs-on: ubuntu-latest
-    permissions:
-      id-token: write
-    steps:
-      - name: Download Python wheels and sdist
-        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          path: pypi-dist
-          pattern: '{wheel-*,sdist}'
-          merge-multiple: true
-
-      - name: Publish to PyPI (Trusted Publishing)
-        uses: pypa/gh-action-pypi-publish@7245906fb61fa33a13554f9d5fb856fe61758086 # v1.14.3
-        with:
-          packages-dir: pypi-dist

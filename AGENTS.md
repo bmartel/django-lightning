@@ -17,7 +17,8 @@ file.
 - `rust_core/`: Cargo workspace built by maturin into `django_lightning._native`.
   Crates: `rust_core_pyo3` (PyO3 bindings only), `db_engine` (query engine),
   `core_utils` (example domain crate), `app_models` (generated typed structs).
-- `cli/`: the `create-django-bolt` scaffolding binary. `tests/`: package tests
+- `cli/`: the `create-django-bolt` binary (`new` scaffolds a project, `adopt` adds
+  `django_lightning` to an existing one). `tests/`: package tests
   with the `tests/sampleapp` test app. `benchmarks/`: the benchmark harness.
 - Stack: Python 3.12+, Django 6, django-bolt 0.13, msgspec, PyO3 0.30, sqlx 0.9.
 

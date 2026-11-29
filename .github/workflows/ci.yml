@@ -214,7 +214,7 @@ jobs:
 
   # >>> template-only
   adoption-smoke:
-    name: Adoption Smoke Test (wheel into a plain Django + DRF project)
+    name: Adoption Smoke Test (adopt into a plain Django + DRF project)
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -237,13 +237,13 @@ jobs:
       - name: Cache Rust build artifacts
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: rust_core
+          workspaces: cli
 
-      - name: Build wheel
-        run: uv build --wheel --out-dir dist
+      - name: Build the CLI
+        run: cargo build --locked --manifest-path cli/Cargo.toml
 
       - name: Adopt into a fresh project and verify
-        run: ./scripts/adoption-smoke.sh dist/*.whl
+        run: ./scripts/adoption-smoke.sh cli/target/debug/create-django-bolt
   # <<< template-only
 
   docker-smoke:

@@ -17,21 +17,39 @@ previous server command.
 | Python | 3.12 or newer |
 | Django | 6.1.3 or newer |
 | Database | Any Django backend. The native query engine supports PostgreSQL and SQLite; on other backends the same helpers serve through the ORM. |
-| Toolchain | None when installing a wheel. Building from source needs a Rust toolchain. |
+| Toolchain | A Rust toolchain to compile the query engine, or none with `--no-rust`. |
 
 ## 1. Install
 
+Install the `create-django-bolt` binary (see the README), then run this in the
+directory that contains `manage.py`:
+
 ```bash
-uv add django-bolt "django-lightning @ git+https://github.com/bmartel/django-lightning"
+create-django-bolt adopt
 ```
 
-Installing from the repository builds the Rust extension locally, which needs a
-Rust toolchain (`rustup`). The release workflow also builds wheels for Linux,
-macOS and Windows and attaches them to GitHub releases; once a release carries
-them, install the wheel for your platform by URL and no toolchain is needed. If
-the extension is not present, the package still works and serves every native
-helper through the ORM; `manage.py lightning_doctor` tells you which mode you
-are in.
+It writes one directory, `vendor/django-lightning/`, holding the
+`django_lightning` package, its Rust query engine and a `pyproject.toml` that
+makes the directory installable. Nothing else in your project changes. Commit
+the directory with your code and install it as a local dependency:
+
+```bash
+uv add ./vendor/django-lightning        # uv
+pip install ./vendor/django-lightning   # pip: also add the path to your requirements file
+poetry add ./vendor/django-lightning    # Poetry
+```
+
+`django-bolt` and `msgspec` are installed with it. Installing compiles the Rust
+engine, which needs a Rust toolchain (`rustup`) wherever your project is built,
+including your Docker image's build stage.
+
+| Option | Effect |
+| :-- | :-- |
+| `--no-rust` | Leaves the Rust engine out. Needs no toolchain; every native helper serves through the ORM. |
+| `--dest DIR` | Places the package somewhere other than `vendor/django-lightning`. |
+| `--force` | Replaces an existing copy. This is how you update: run it with a newer `create-django-bolt`, reinstall, and run `migrate`. |
+
+`manage.py lightning_doctor` tells you whether the native engine is active.
 
 Add both apps:
 
@@ -292,5 +310,6 @@ its heartbeat goes stale.
   client deadline (`NATIVE_QUERY_TIMEOUT_MS`, default 30 s). Behind a
   transaction-mode pooler that server-side timeout is not sent; configure a
   statement timeout on the pooler or the database role instead.
-- **No prebuilt package index release yet.** Install from the repository or from
-  release wheels.
+- **No prebuilt package.** The Rust engine is compiled when your project
+  installs the vendored copy, so builds need a Rust toolchain unless you adopted
+  with `--no-rust`.

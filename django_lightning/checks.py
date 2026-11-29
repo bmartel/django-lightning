@@ -96,7 +96,11 @@ def check_native_extension(app_configs, **kwargs):
         Info(
             "The django-lightning native extension is not installed; native query helpers "
             "are serving through the ORM.",
-            hint="Install a wheel that includes it, or build it with `maturin develop --release`.",
+            hint=(
+                "It is compiled from the Rust sources when the package is installed, which "
+                "needs a Rust toolchain. Projects set up with `--no-rust` do not include "
+                "those sources."
+            ),
             id="django_lightning.I001",
         )
     ]

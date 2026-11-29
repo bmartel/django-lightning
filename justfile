@@ -51,10 +51,10 @@ bench-all *args:
     uv run python benchmarks/run.py {{args}}
 
 # >>> template-only
-# Build a wheel and verify it can be adopted by a plain Django + DRF project
+# Run `create-django-bolt adopt` in a plain Django + DRF project and verify it
 adoption-smoke:
-    rm -rf dist && uv build --wheel --out-dir dist
-    ./scripts/adoption-smoke.sh dist/*.whl
+    cargo build --locked --manifest-path cli/Cargo.toml
+    ./scripts/adoption-smoke.sh cli/target/debug/create-django-bolt
 # <<< template-only
 
 # Run project environment and configuration diagnostics
