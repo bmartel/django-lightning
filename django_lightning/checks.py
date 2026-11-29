@@ -104,3 +104,40 @@ def check_native_extension(app_configs, **kwargs):
             id="django_lightning.I001",
         )
     ]
+
+
+@register(Tags.admin)
+def check_admin_charts(app_configs, **kwargs):
+    """`lightning_charts` declarations must name real fields of the right type."""
+    from django.apps import apps
+
+    if not apps.is_installed("django.contrib.admin"):
+        return []
+    from django.contrib import admin
+
+    from django_lightning.admin_ui.charts import Chart
+
+    issues = []
+    for model, model_admin in admin.site._registry.items():
+        declared = getattr(model_admin, "lightning_charts", None) or ()
+        for chart in declared:
+            name = type(model_admin).__name__
+            if not isinstance(chart, Chart):
+                issues.append(
+                    Error(
+                        f"{name}.lightning_charts must contain Chart instances, not {chart!r}.",
+                        hint="Use TimeSeries, Breakdown or ECharts from admin_ui.charts.",
+                        obj=type(model_admin),
+                        id="django_lightning.E010",
+                    )
+                )
+                continue
+            issues.extend(
+                Error(
+                    f"{name}.lightning_charts: {problem}",
+                    obj=type(model_admin),
+                    id="django_lightning.E011",
+                )
+                for problem in chart.check(model)
+            )
+    return issues

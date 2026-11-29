@@ -21,9 +21,10 @@ async def orders(request, status: str = "open"):
 
 The repository contains two things:
 
-- **`django_lightning/`**: a Django app (the query engine, health checks, typed
-  settings, async data migrations, caching, query-plan assertions, adoption
-  tooling). `create-django-bolt adopt` adds it to any Django 6.1 project.
+- **`django_lightning/`**: a Django app (the query engine, a Material Design 3
+  interface for the Django admin, health checks, typed settings, async data
+  migrations, caching, query-plan assertions, adoption tooling).
+  `create-django-bolt adopt` adds it to any Django 6.1 project.
 - **A starter project** (`app/`, `config/`, deployment files) that uses it, with
   authentication, multi-tenancy, background workers, Docker, Kubernetes and Fly.io
   configuration. `create-django-bolt new` scaffolds a project from it.
@@ -35,6 +36,7 @@ The repository contains two things:
 - [Start a new project](#start-a-new-project)
 - [Run it locally](#run-it-locally)
 - [The native query engine](#the-native-query-engine)
+- [Lightning Admin](#lightning-admin)
 - [What the starter includes](#what-the-starter-includes)
 - [Security](#security)
 - [Configuration](#configuration)
@@ -191,7 +193,7 @@ uv run manage.py runbolt --dev
 | :-- | :-- |
 | `http://localhost:8000/docs` | Interactive API reference (DEBUG only) |
 | `http://localhost:8000/health/live`, `/health/ready` | Liveness and readiness probes |
-| `http://localhost:8000/admin/` | Django admin (`uv run manage.py createsuperuser`) |
+| `http://localhost:8000/admin/` | [Lightning Admin](#lightning-admin) (`uv run manage.py createsuperuser`) |
 | `http://localhost:8000/mcp` | Developer MCP server (DEBUG only, loopback only) |
 
 ## The native query engine
@@ -267,6 +269,50 @@ score_batch = native_async(_native.score_batch)  # awaitable, type hints preserv
 `manage.py generate_rust_models` mirrors your Django models as typed
 `sqlx::FromRow` structs in `rust_core/crates/app_models` for writing your own
 compile-time-checked queries (`--check` fails CI when they drift from the models).
+
+## Lightning Admin
+
+`django_lightning.admin_ui` replaces the pages of the Django admin with a
+Material Design 3 interface. Your `ModelAdmin` classes, permissions, forms,
+validation, actions, filters, inlines and log entries stay as they are; one line
+of the URL configuration changes:
+
+```python
+from django_lightning import admin_ui
+
+urlpatterns = [
+    path("admin/", admin_ui.site.urls),  # was: admin.site.urls
+]
+```
+
+- **Same admin underneath.** Each request runs the `ModelAdmin` view the stock
+  admin would have run, so `get_queryset`, `has_*_permission`, `save_model` and
+  form validation apply unchanged. URL names (`admin:app_model_change`) keep
+  working.
+- **Built with [Alacris](https://github.com/bmartel/alacris)** web components
+  and signals, shipped as static files of the package: no Node toolchain, no
+  CDN, no inline scripts. It runs under `default-src 'self'`.
+- **Faster to use.** Navigation, search, filters and paging update in place. The
+  search bar (`/`) opens any model or searches objects across all of them.
+  A foreign key to a large table becomes a search-as-you-type lookup instead of
+  a select box holding every row.
+- **Material Design 3 throughout**: window, pane and navigation-drawer layout,
+  Google Sans Flex served from the package, light and dark schemes from one
+  seed colour. Keyboard reachable, focus managed on navigation, usable on a
+  phone.
+- **Charts.** Apache ECharts is built in. Declare
+  `lightning_charts = (charts.TimeSeries("created_at"), charts.Breakdown("status"))`
+  on a `ModelAdmin` and its list page gets an Insights panel that follows the
+  active filters; `dashboard=True` pins a chart to the home page, next to model
+  counts and recent activity. Results are cached, cleared whenever something is
+  saved through the admin, and the cache durations are set from the admin's own
+  Settings page.
+- **Nothing is lost.** Custom admin views, and any `ModelAdmin` marked
+  `lightning_admin = False`, are served by the stock admin at the same URLs.
+
+Theme it with one colour: `LIGHTNING = {"ADMIN_THEME": {"seed": "#0b57d0"}}`.
+Supported options, security notes and limitations are in
+**[docs/ADMIN.md](docs/ADMIN.md)**.
 
 ## What the starter includes
 

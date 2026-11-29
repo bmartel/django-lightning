@@ -116,6 +116,22 @@ Replace DB-touching liveness probes with `/health/live` (no dependencies) and us
 `/health/ready` for readiness, so a database blip drains instances instead of
 restarting all of them.
 
+## Optional: the new admin interface
+
+The admin keeps working unchanged after step 4. To replace its pages with
+Lightning Admin (same `ModelAdmin` classes, permissions and URLs), change the
+admin line of your URL configuration:
+
+```python
+from django_lightning import admin_ui
+
+urlpatterns = [
+    path("admin/", admin_ui.site.urls),  # was: admin.site.urls
+]
+```
+
+Details and the opt-outs are in [ADMIN.md](ADMIN.md).
+
 ## 5. Port endpoints, hottest first
 
 Use your request logs or APM to pick the endpoints that carry the load. For each

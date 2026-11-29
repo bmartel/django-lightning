@@ -51,3 +51,63 @@ class AsyncMigration(models.Model):
 
     def __str__(self) -> str:
         return f"{self.name} [{self.status}] ({self.processed_count}/{self.total_count})"
+
+
+class AdminSettings(models.Model):
+    """Runtime settings of Lightning Admin, edited from the admin itself.
+
+    There is one row (``pk=1``), created by the migration. Changing it takes
+    effect on the next request and clears everything the admin had cached.
+    """
+
+    SINGLETON_PK = 1
+    # Seconds a cached result is kept. 0 means "compute it every time".
+    DURATIONS = [
+        (0, "Off"),
+        (30, "30 seconds"),
+        (60, "1 minute"),
+        (300, "5 minutes"),
+        (900, "15 minutes"),
+        (3600, "1 hour"),
+        (86400, "1 day"),
+    ]
+
+    dashboard_cache_seconds = models.PositiveIntegerField(
+        "home page cache",
+        choices=DURATIONS,
+        default=60,
+        help_text=(
+            "How long the home page keeps its model counts, activity and pinned charts "
+            "before computing them again."
+        ),
+    )
+    charts_cache_seconds = models.PositiveIntegerField(
+        "Insights cache",
+        choices=DURATIONS,
+        default=60,
+        help_text=(
+            "How long a list page keeps the charts of its Insights panel for one "
+            "combination of filters and search."
+        ),
+    )
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        verbose_name = "admin settings"
+        verbose_name_plural = "admin settings"
+
+    def __str__(self) -> str:
+        return "Admin settings"
+
+    def save(self, *args, **kwargs) -> None:
+        self.pk = self.SINGLETON_PK
+        super().save(*args, **kwargs)
+        # New durations must not be judged against entries stored under old ones.
+        from django_lightning.admin_ui import caching
+
+        caching.invalidate()
+
+    @classmethod
+    def load(cls) -> "AdminSettings":
+        """The settings in force: the stored row, or the defaults without one."""
+        return cls.objects.filter(pk=cls.SINGLETON_PK).first() or cls(pk=cls.SINGLETON_PK)

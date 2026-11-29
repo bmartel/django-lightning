@@ -31,7 +31,7 @@ build-backend = \"setuptools.build_meta\"
 include = [\"django_lightning*\"]
 
 [tool.setuptools.package-data]
-django_lightning = [\"py.typed\", \"*.pyi\"]
+django_lightning = [\"py.typed\", \"*.pyi\", \"static/**/*\", \"templates/**/*\"]
 ";
 
 const PROTECTED_URLS: &[&str] = &[

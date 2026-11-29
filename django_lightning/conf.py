@@ -61,6 +61,25 @@ DEFAULTS: dict[str, Any] = {
     # Dotted path to the saq.Queue used to enqueue async data migrations, e.g.
     # "myapp.tasks.queue". Only needed for `manage.py async_migrate --enqueue`.
     "WORKER_QUEUE": None,
+    # --- Lightning Admin (django_lightning.admin_ui) ----------------------------
+    # Passed to the Alacris theme engine: {"seed": "#rrggbb"} derives the whole
+    # light and dark colour scheme; "colors", "shape", "density" and "typography"
+    # are accepted too. The typeface is Google Sans Flex, served from this
+    # package's static files, so no font is fetched from another origin.
+    "ADMIN_THEME": {"seed": "#0b57d0"},
+    # A relation with more rows than this is not sent as a list of options; the
+    # form looks rows up as you type instead.
+    "ADMIN_MAX_CHOICES": 200,
+    # Models ("app_label.modelname") that keep the stock admin pages. The same
+    # opt-out per class is `lightning_admin = False` on a ModelAdmin.
+    "ADMIN_CLASSIC_MODELS": (),
+    # Keep the stock login page (a custom login template, a second factor).
+    "ADMIN_CLASSIC_LOGIN": False,
+    # The Django cache (a key of CACHES) holding the admin's home page data and
+    # chart results. How long they are kept is set in the admin itself, under
+    # "Admin settings". With several server processes use a shared cache (Redis)
+    # so a change made through one process clears what the others hold.
+    "ADMIN_CACHE_ALIAS": "default",
 }
 
 
