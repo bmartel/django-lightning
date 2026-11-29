@@ -6,7 +6,7 @@
 # >>> package-metadata
 [project]
 name = "django-lightning"
-version = "1.7.0"
+version = "1.8.0"
 description = "High-performance Django toolkit and starter built on django-bolt: Rust-native query fast path, async-first building blocks, and production deployment scaffolding"
 readme = "README.md"
 license = "MIT"

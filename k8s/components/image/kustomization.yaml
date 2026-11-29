@@ -11,4 +11,4 @@ kind: Component
 images:
   - name: ghcr.io/bmartel/django-lightning
     newName: ghcr.io/bmartel/django-lightning
-    newTag: "1.7.0"
+    newTag: "1.8.0"

@@ -1078,7 +1078,7 @@ dependencies = [
 
 [[package]]
 name = "rust_core"
-version = "1.7.0"
+version = "1.8.0"
 dependencies = [
  "core_utils",
  "db_engine",
