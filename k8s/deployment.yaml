@@ -56,7 +56,7 @@ spec:
       containers:
         - name: api
           # Override tag/digest per release via kustomization.yaml `images:`.
-          image: ghcr.io/bmartel/django-lightning
+          image: ghcr.io/bmartel/django-lightning:1.6.0
           imagePullPolicy: Always
           securityContext:
             allowPrivilegeEscalation: false
@@ -73,6 +73,11 @@ spec:
             - containerPort: 8000
               name: http
               protocol: TCP
+          env:
+            # Only the web process sends response headers. Raise to 31536000 once
+            # HTTPS is confirmed working for every subdomain.
+            - name: SECURE_HSTS_SECONDS
+              value: "3600"
           envFrom:
             - configMapRef:
                 name: django-lightning-config

@@ -1,0 +1,6 @@
+# Trivy settings shared by CI and `just audit` (loaded from the working directory).
+ignorefile: .trivyignore.yaml
+rego:
+  # Inputs for checks that are meant to be configured per project.
+  data:
+    - .trivy/data

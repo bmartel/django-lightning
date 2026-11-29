@@ -1,0 +1,6 @@
+# Registries that workload images may be pulled from (Trivy check KSV-0125).
+# Without this the check only accepts a fixed list of cloud-provider registries.
+# List the registry your images are published to.
+ksv0125:
+  trusted_registries:
+    - ghcr.io

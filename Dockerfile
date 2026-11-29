@@ -44,7 +44,8 @@ RUN --mount=type=cache,target=/root/.cache/uv \
 # >>> rust
 # Put the compiled extension next to the package sources, so the copy of
 # django_lightning that the runtime stage takes from here is complete.
-RUN cp .venv/lib/python3.13/site-packages/django_lightning/_native*.so django_lightning/
+# The path is globbed so a base-image Python upgrade does not break the build.
+RUN cp .venv/lib/python3.*/site-packages/django_lightning/_native*.so django_lightning/
 # <<< rust
 
 # ==============================================================================

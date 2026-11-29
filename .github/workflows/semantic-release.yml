@@ -37,3 +37,6 @@ jobs:
         uses: python-semantic-release/python-semantic-release@b700dbeb1f431a0fcc30a79f3f0869407fe07278 # v10.7.0
         with:
           github_token: ${{ secrets.ADMIN_PAT }}
+          # Commit, tag and push only. The release workflow that the tag starts
+          # creates the GitHub release once the artifacts are built.
+          vcs_release: "false"
