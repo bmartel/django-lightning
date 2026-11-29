@@ -55,7 +55,7 @@ spec:
       containers:
         - name: worker
           # Override tag/digest per release via kustomization.yaml `images:`.
-          image: ghcr.io/bmartel/django-lightning:1.6.1
+          image: ghcr.io/bmartel/django-lightning:1.7.0
           imagePullPolicy: Always
           securityContext:
             allowPrivilegeEscalation: false
