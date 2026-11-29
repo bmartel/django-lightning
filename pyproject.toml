@@ -1,6 +1,6 @@
 [project]
 name = "django-lightning"
-version = "1.6.0"
+version = "1.6.1"
 description = "High-performance Django toolkit and starter built on django-bolt: Rust-native query fast path, async-first building blocks, and production deployment scaffolding"
 readme = "README.md"
 license = "MIT"
