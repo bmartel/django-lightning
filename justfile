@@ -57,6 +57,11 @@ adoption-smoke:
     ./scripts/adoption-smoke.sh cli/target/debug/create-django-bolt
 # <<< template-only
 
+# Download, verify and vendor the pinned Alacris builds used by Lightning Admin
+# (pass --check to only compare)
+vendor-admin-ui *args:
+    uv run python scripts/vendor_alacris.py {{args}}
+
 # Run project environment and configuration diagnostics
 doctor:
     uv run manage.py lightning_doctor

@@ -1,0 +1,20 @@
+{% load static %}<!DOCTYPE html>
+<html lang="{{ lang }}" dir="{{ dir }}">
+<head>
+<meta charset="utf-8">
+<title>{{ site_title }}</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content">
+<meta name="robots" content="noindex, nofollow">
+<meta name="color-scheme" content="light dark">
+<link rel="preload" as="font" type="font/woff2" crossorigin href="{% static 'lightning_admin/vendor/fonts/google-sans-flex/latin.woff2' %}">
+<link rel="stylesheet" href="{% static 'lightning_admin/admin.css' %}">
+{% for module in modules %}<link rel="modulepreload" href="{% static module %}">
+{% endfor %}<script type="application/json" id="la-bootstrap">{{ bootstrap|safe }}</script>
+<script type="module" src="{% static 'lightning_admin/app/main.js' %}"></script>
+</head>
+<body>
+<a class="la-skip" href="#la-main">Skip to main content</a>
+<div id="la-root" aria-busy="true"><div class="la-boot" role="status"><span class="la-boot-bar"></span><span class="la-visually-hidden">Loading</span></div></div>
+<noscript><p class="la-noscript">This admin interface needs JavaScript.</p></noscript>
+</body>
+</html>

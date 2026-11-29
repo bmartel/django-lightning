@@ -2,6 +2,7 @@ from django.contrib import admin
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 
 from app.models import APIKey, Tenant, TenantMember, User
+from django_lightning.admin_ui import charts
 
 
 @admin.register(User)
@@ -18,6 +19,13 @@ class UserAdmin(BaseUserAdmin):
     list_filter = ("is_staff", "is_superuser", "is_active", "date_joined")
     search_fields = ("username", "email", "first_name", "last_name")
     ordering = ("-date_joined",)
+    # Shown in the list page's Insights panel; the first one is also pinned to
+    # the admin home page.
+    lightning_charts = (
+        charts.TimeSeries("date_joined", title="Sign-ups", dashboard=True),
+        charts.TimeSeries("date_joined", title="Sign-ups by month", period="month", kind="column"),
+        charts.Breakdown("is_active", title="Active accounts"),
+    )
 
     fieldsets = tuple(BaseUserAdmin.fieldsets or ()) + (
         ("Profile Information", {"fields": ("bio", "avatar_url")}),
