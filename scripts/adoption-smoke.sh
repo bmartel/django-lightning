@@ -2,20 +2,25 @@
 # End-to-end check of the "adopt in an existing project" path.
 #
 # Creates a plain Django + Django REST Framework project in a temp directory,
-# installs a built django-lightning wheel into it (no source checkout on the
-# path), follows docs/MIGRATING.md, and verifies that under `runbolt`:
+# runs `create-django-bolt adopt` in it, installs the package that command
+# placed in the project (compiling the Rust engine), follows docs/MIGRATING.md,
+# and verifies that under `runbolt`:
 #   - an existing sync Django view, a DRF endpoint and the admin still work;
 #   - the health endpoints answer and report the native engine;
 #   - a new django-bolt endpoint using the native engine returns the same rows
 #     as the DRF endpoint.
 #
 # Usage:
-#   uv build --wheel --out-dir dist && ./scripts/adoption-smoke.sh dist/*.whl
+#   cargo build --manifest-path cli/Cargo.toml
+#   ./scripts/adoption-smoke.sh cli/target/debug/create-django-bolt
+#
+# The template is this checkout; only files tracked by git are used.
 
 set -eu
 
-WHEEL="${1:?usage: adoption-smoke.sh path/to/django_lightning-*.whl}"
-WHEEL="$(cd "$(dirname "$WHEEL")" && pwd)/$(basename "$WHEEL")"
+CLI="${1:?usage: adoption-smoke.sh path/to/create-django-bolt}"
+CLI="$(cd "$(dirname "$CLI")" && pwd)/$(basename "$CLI")"
+TEMPLATE="$(cd "$(dirname "$0")/.." && pwd)"
 PORT="${PORT:-18765}"
 WORK="$(mktemp -d)"
 SERVER_PID=""
@@ -31,10 +36,22 @@ trap cleanup EXIT INT TERM
 
 cd "$WORK"
 uv venv --quiet
-uv pip install --quiet "django>=6.1.3" djangorestframework django-bolt "$WHEEL"
+uv pip install --quiet "django>=6.1.3" djangorestframework
 PY="$WORK/.venv/bin/python"
 
 "$WORK/.venv/bin/django-admin" startproject legacy .
+
+# Step 1 of the guide: add the package to the project and install it.
+"$CLI" adopt . --template "$TEMPLATE" --yes
+test -f vendor/django-lightning/pyproject.toml
+test -d vendor/django-lightning/rust_core
+uv pip install --quiet ./vendor/django-lightning
+# A second run must refuse to overwrite, and --force must replace the copy.
+if "$CLI" adopt . --template "$TEMPLATE" --yes > /dev/null 2>&1; then
+  echo "FAIL: adopt overwrote an existing copy without --force" >&2
+  exit 1
+fi
+"$CLI" adopt . --template "$TEMPLATE" --yes --force > /dev/null
 "$PY" manage.py startapp shop
 
 cat > shop/models.py <<'PYEOF'
@@ -87,7 +104,7 @@ urlpatterns = [
 ]
 PYEOF
 
-# Step 1 of the guide: add the apps.
+# Still step 1: add the apps.
 cat >> legacy/settings.py <<'PYEOF'
 
 INSTALLED_APPS += ["rest_framework", "shop", "django_bolt", "django_lightning"]
@@ -161,7 +178,7 @@ from pathlib import Path
 
 ready = json.loads(Path("ready.json").read_text())
 assert ready["status"] == "ok" and ready["database"] == "connected", ready
-assert ready["native"] is True, "the wheel's native engine is not active"
+assert ready["native"] is True, "the adopted package's native engine is not active"
 
 assert json.loads(Path("legacy.json").read_text()) == {"count": 5, "served_by": "django view"}
 

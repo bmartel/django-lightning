@@ -67,7 +67,7 @@ fn create_git_fixture(root: &Path) {
     .unwrap();
     fs::write(
         root.join("pyproject.toml"),
-        "[project]\nname = \"django-lightning\"\n# >>> rust\n[build-system]\nbuild-backend = \"maturin\"\n# <<< rust\n# >>> template-only\n[tool.semantic_release]\n# <<< template-only\n",
+        "# >>> package-metadata\n[project]\nname = \"django-lightning\"\nversion = \"1.4.1\"\ndependencies = [\"django-bolt\"]\n# <<< package-metadata\n\n[project.optional-dependencies]\nstarter = [\"psycopg\"]\n\n# >>> package-metadata\n# >>> rust\n[build-system]\nbuild-backend = \"maturin\"\n# <<< rust\n# <<< package-metadata\n# >>> template-only\n[tool.semantic_release]\n# <<< template-only\n",
     )
     .unwrap();
     fs::write(
@@ -317,4 +317,173 @@ fn integration_clones_git_url_to_temp_and_scaffolds_cleanly() {
     assert!(dest.join("django_lightning/LICENSE").is_file());
     assert!(!dest.join("cli").exists());
     assert!(!dest.join("untracked_notes.txt").exists());
+}
+
+/// An existing Django project is anything with a `manage.py`.
+fn create_existing_project(root: &Path) {
+    fs::create_dir_all(root.join("shop")).unwrap();
+    fs::write(root.join("manage.py"), "#!/usr/bin/env python\n").unwrap();
+    fs::write(root.join("shop/models.py"), "# existing code\n").unwrap();
+}
+
+fn run_adopt(project: &Path, template: &Path, extra: &[&str]) -> std::process::Output {
+    let mut args = vec![
+        "adopt",
+        project.to_str().unwrap(),
+        "-t",
+        template.to_str().unwrap(),
+        "--yes",
+    ];
+    args.extend_from_slice(extra);
+    Command::new(cli_bin()).args(args).output().unwrap()
+}
+
+#[test]
+fn integration_adopt_adds_an_installable_package_to_an_existing_project() {
+    let fixture = TempDir::new("cli-adopt-src");
+    create_git_fixture(fixture.path());
+    let project = TempDir::new("cli-adopt-project");
+    create_existing_project(project.path());
+
+    let output = run_adopt(project.path(), fixture.path(), &[]);
+    assert!(
+        output.status.success(),
+        "adopt failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    let vendored = project.path().join("vendor/django-lightning");
+    assert!(vendored.join("django_lightning/__init__.py").is_file());
+    assert!(vendored.join("rust_core/src/lib.rs").is_file());
+    assert!(vendored.join("LICENSE").is_file());
+    assert!(
+        fs::read_to_string(vendored.join("README.md"))
+            .unwrap()
+            .contains("django-lightning 1.4.1")
+    );
+
+    // Only the package's own metadata: no starter extras, release settings or markers.
+    let pyproject = fs::read_to_string(vendored.join("pyproject.toml")).unwrap();
+    assert!(pyproject.contains("name = \"django-lightning\""));
+    assert!(pyproject.contains("dependencies = [\"django-bolt\"]"));
+    assert!(pyproject.contains("build-backend = \"maturin\""));
+    assert!(!pyproject.contains("starter"));
+    assert!(!pyproject.contains("semantic_release"));
+    assert!(!pyproject.contains(">>>") && !pyproject.contains("<<<"));
+
+    // Nothing else from the template, and the project's own files are untouched.
+    assert!(!project.path().join("app").exists());
+    assert!(!project.path().join("config").exists());
+    assert!(!project.path().join("pyproject.toml").exists());
+    assert!(!vendored.join("untracked_notes.txt").exists());
+    assert_eq!(
+        fs::read_to_string(project.path().join("shop/models.py")).unwrap(),
+        "# existing code\n"
+    );
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("pip install ./vendor/django-lightning"));
+}
+
+#[test]
+fn integration_adopt_without_rust_uses_a_pure_python_build() {
+    let fixture = TempDir::new("cli-adopt-src-norust");
+    create_git_fixture(fixture.path());
+    let project = TempDir::new("cli-adopt-project-norust");
+    create_existing_project(project.path());
+    fs::write(project.path().join("uv.lock"), "version = 1\n").unwrap();
+
+    let output = run_adopt(
+        project.path(),
+        fixture.path(),
+        &["--no-rust", "--dest", "third_party/lightning"],
+    );
+    assert!(output.status.success());
+
+    let vendored = project.path().join("third_party/lightning");
+    assert!(vendored.join("django_lightning/__init__.py").is_file());
+    assert!(!vendored.join("rust_core").exists());
+    let pyproject = fs::read_to_string(vendored.join("pyproject.toml")).unwrap();
+    assert!(pyproject.contains("build-backend = \"setuptools.build_meta\""));
+    assert!(!pyproject.contains("maturin"));
+
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    assert!(stdout.contains("uv add ./third_party/lightning"));
+    assert!(stdout.contains("uv run python manage.py migrate"));
+}
+
+#[test]
+fn integration_adopt_replaces_an_existing_copy_only_with_force() {
+    let fixture = TempDir::new("cli-adopt-src-force");
+    create_git_fixture(fixture.path());
+    let project = TempDir::new("cli-adopt-project-force");
+    create_existing_project(project.path());
+
+    assert!(
+        run_adopt(project.path(), fixture.path(), &["--no-rust"])
+            .status
+            .success()
+    );
+    let vendored = project.path().join("vendor/django-lightning");
+    fs::write(vendored.join("stale.txt"), "left over from an old version").unwrap();
+
+    let refused = run_adopt(project.path(), fixture.path(), &[]);
+    assert!(!refused.status.success());
+    assert!(String::from_utf8_lossy(&refused.stderr).contains("--force"));
+    assert!(vendored.join("stale.txt").exists());
+    assert!(!vendored.join("rust_core").exists());
+
+    let replaced = run_adopt(project.path(), fixture.path(), &["--force"]);
+    assert!(replaced.status.success());
+    assert!(String::from_utf8_lossy(&replaced.stdout).contains("Updated"));
+    assert!(!vendored.join("stale.txt").exists());
+    assert!(vendored.join("rust_core/src/lib.rs").is_file());
+    // No staging directory is left beside the package.
+    let leftovers: Vec<_> = fs::read_dir(project.path().join("vendor"))
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name())
+        .collect();
+    assert_eq!(leftovers.len(), 1, "unexpected entries: {leftovers:?}");
+}
+
+#[test]
+fn integration_adopt_rejects_unsuitable_targets() {
+    let fixture = TempDir::new("cli-adopt-src-err");
+    create_git_fixture(fixture.path());
+
+    // Not a Django project.
+    let empty = TempDir::new("cli-adopt-empty");
+    let output = run_adopt(empty.path(), fixture.path(), &[]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("manage.py"));
+    assert!(!empty.path().join("vendor").exists());
+
+    // A project created by `new` already carries the package at the top level.
+    let scaffolded = TempDir::new("cli-adopt-scaffolded");
+    create_existing_project(scaffolded.path());
+    fs::create_dir_all(scaffolded.path().join("django_lightning")).unwrap();
+    let output = run_adopt(scaffolded.path(), fixture.path(), &[]);
+    assert!(!output.status.success());
+    assert!(!scaffolded.path().join("vendor").exists());
+
+    // The destination must stay inside the project.
+    let project = TempDir::new("cli-adopt-escape");
+    create_existing_project(project.path());
+    let output = run_adopt(project.path(), fixture.path(), &["--dest", "../outside"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("--dest"));
+
+    // A template without marked package metadata is refused, leaving nothing behind.
+    let old_template = TempDir::new("cli-adopt-old-template");
+    fs::create_dir_all(old_template.path().join("django_lightning")).unwrap();
+    fs::write(old_template.path().join("django_lightning/__init__.py"), "").unwrap();
+    fs::write(
+        old_template.path().join("pyproject.toml"),
+        "[project]\nname = \"x\"\n",
+    )
+    .unwrap();
+    let output = run_adopt(project.path(), old_template.path(), &["--no-rust"]);
+    assert!(!output.status.success());
+    assert!(String::from_utf8_lossy(&output.stderr).contains("package-metadata"));
+    assert!(!project.path().join("vendor/django-lightning").exists());
 }

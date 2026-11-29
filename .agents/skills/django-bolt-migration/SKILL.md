@@ -15,11 +15,12 @@ For the full end-to-end migration guide, see [docs/MIGRATING.md](../../../docs/M
 
 You do not have to rewrite an application all at once. `django-bolt` can sit in front of an existing Django `URLconf` and forward unmatched requests to Django, DRF, and Django admin unchanged:
 
-1. **Install the `django_lightning` package** (which pulls in `django-bolt` and `msgspec`):
+1. **Add the `django_lightning` package with the `create-django-bolt` binary**, from the directory containing `manage.py`:
    ```bash
-   uv add django-bolt "django-lightning @ git+https://github.com/bmartel/django-lightning"
+   create-django-bolt adopt              # writes vendor/django-lightning/ (add --no-rust to skip the Rust engine)
+   uv add ./vendor/django-lightning      # or pip install / poetry add; pulls in django-bolt and msgspec
    ```
-   (Or install a release wheel by URL, or run `uv sync` inside a checkout of this repository.)
+   Installing compiles the Rust engine (needs a Rust toolchain). Update later with `create-django-bolt adopt --force`.
 
 2. **Add to `INSTALLED_APPS` and migrate**:
    Add `"django_bolt"` and `"django_lightning"` to `INSTALLED_APPS` in your settings module, then run:

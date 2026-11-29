@@ -2,7 +2,6 @@ use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
 use colored::*;
 use dialoguer::{Confirm, Input};
-use std::collections::HashSet;
 use std::fs;
 use std::io::IsTerminal;
 use std::path::{Component, Path, PathBuf};
@@ -14,11 +13,30 @@ const REPO_URL: &str = "https://github.com/bmartel/django-lightning.git";
 const TEMPLATE_IMAGE: &str = "ghcr.io/bmartel/django-lightning";
 const IMAGE_REGISTRY_PLACEHOLDER: &str = "ghcr.io/your-org/";
 
+const GUIDE_URL: &str = "https://github.com/bmartel/django-lightning/blob/main/docs/MIGRATING.md";
+
+/// Where `adopt` places the package inside an existing project.
+const DEFAULT_VENDOR_DIR: &str = "vendor/django-lightning";
+const PACKAGE_DIR: &str = "django_lightning";
+const RUST_DIR: &str = "rust_core";
+
+/// Build configuration for a copy of the package without the Rust engine. The
+/// template only describes the maturin build, which needs the Rust sources.
+const PURE_PYTHON_BUILD_SYSTEM: &str = "\
+[build-system]
+requires = [\"setuptools>=77\"]
+build-backend = \"setuptools.build_meta\"
+
+[tool.setuptools.packages.find]
+include = [\"django_lightning*\"]
+
+[tool.setuptools.package-data]
+django_lightning = [\"py.typed\", \"*.pyi\"]
+";
+
 const PROTECTED_URLS: &[&str] = &[
     "raw.githubusercontent.com/bmartel/django-lightning",
     "github.com/bmartel/django-lightning",
-    // The installable package keeps its name; only the project is renamed.
-    "django-lightning @ git+",
 ];
 
 const RESERVED_NAMES: &[&str] = &[
@@ -145,12 +163,39 @@ struct ScaffoldArgs {
     yes: bool,
 }
 
+#[derive(Args, Debug, Clone)]
+struct AdoptArgs {
+    /// Existing Django project directory (the one containing manage.py)
+    #[arg(value_name = "PROJECT_DIR", default_value = ".")]
+    project: PathBuf,
+
+    /// Custom template directory or repository URL
+    #[arg(short, long)]
+    template: Option<String>,
+
+    /// Where to place the package, relative to the project directory
+    #[arg(long, value_name = "DIR", default_value = DEFAULT_VENDOR_DIR)]
+    dest: PathBuf,
+
+    /// Leave out the Rust query engine (native helpers then serve through the ORM)
+    #[arg(long, default_value_t = false)]
+    no_rust: bool,
+
+    /// Replace an existing copy; use this to update to a newer version
+    #[arg(long, default_value_t = false)]
+    force: bool,
+
+    /// Non-interactive mode: accept defaults without prompting
+    #[arg(short = 'y', long, default_value_t = false)]
+    yes: bool,
+}
+
 #[derive(Parser, Debug)]
 #[command(
     name = "create-django-bolt",
     author,
     version,
-    about = "Ultra-fast CLI binary to scaffold production-ready Django-Bolt applications"
+    about = "Create Django-Bolt projects, and add django-lightning to existing Django projects"
 )]
 struct Cli {
     #[command(subcommand)]
@@ -164,6 +209,8 @@ struct Cli {
 enum Commands {
     /// Scaffold a new Django-Bolt project
     New(ScaffoldArgs),
+    /// Add django-lightning to an existing Django project
+    Adopt(AdoptArgs),
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -177,13 +224,72 @@ struct ProjectNames {
 enum MarkerKind {
     TemplateOnly,
     Rust,
+    /// Parts of `pyproject.toml` that describe the `django_lightning` package
+    /// itself, as opposed to the starter project around it.
+    PackageMetadata,
 }
 
 impl MarkerKind {
+    const ALL: [MarkerKind; 3] = [
+        MarkerKind::TemplateOnly,
+        MarkerKind::Rust,
+        MarkerKind::PackageMetadata,
+    ];
+
     fn label(self) -> &'static str {
         match self {
             MarkerKind::TemplateOnly => "template-only",
             MarkerKind::Rust => "rust",
+            MarkerKind::PackageMetadata => "package-metadata",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MarkerMode {
+    /// The file as a new project receives it.
+    Project,
+    /// Only the regions marked as package metadata.
+    PackageMetadata,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PackageManager {
+    Uv,
+    Poetry,
+    Pipenv,
+    Pip,
+}
+
+impl PackageManager {
+    fn detect(project_dir: &Path) -> Self {
+        let pyproject = fs::read_to_string(project_dir.join("pyproject.toml")).unwrap_or_default();
+        if project_dir.join("uv.lock").is_file() || pyproject.contains("[tool.uv") {
+            PackageManager::Uv
+        } else if project_dir.join("poetry.lock").is_file() || pyproject.contains("[tool.poetry") {
+            PackageManager::Poetry
+        } else if project_dir.join("Pipfile").is_file() {
+            PackageManager::Pipenv
+        } else {
+            PackageManager::Pip
+        }
+    }
+
+    fn install_command(self, package_path: &str) -> String {
+        match self {
+            PackageManager::Uv => format!("uv add {package_path}"),
+            PackageManager::Poetry => format!("poetry add {package_path}"),
+            PackageManager::Pipenv => format!("pipenv install {package_path}"),
+            PackageManager::Pip => format!("pip install {package_path}"),
+        }
+    }
+
+    fn python(self) -> &'static str {
+        match self {
+            PackageManager::Uv => "uv run python",
+            PackageManager::Poetry => "poetry run python",
+            PackageManager::Pipenv => "pipenv run python",
+            PackageManager::Pip => "python",
         }
     }
 }
@@ -610,74 +716,95 @@ fn should_copy(rel_path: &Path, include_ci: bool, include_rust: bool) -> bool {
 }
 
 fn strip_markers(content: &str, rel_path: &Path, include_rust: bool) -> Result<String> {
+    apply_markers(content, rel_path, include_rust, MarkerMode::Project)
+}
+
+/// The parts of the template's `pyproject.toml` that describe the package.
+fn extract_package_metadata(content: &str, rel_path: &Path, include_rust: bool) -> Result<String> {
+    let extracted = apply_markers(content, rel_path, include_rust, MarkerMode::PackageMetadata)?;
+    let trimmed = extracted.trim_end();
+    if trimmed.is_empty() {
+        return Ok(String::new());
+    }
+    Ok(format!("{trimmed}\n"))
+}
+
+fn find_marker(
+    line: &str,
+    line_no: usize,
+    file_display: &str,
+) -> Result<Option<(MarkerKind, bool)>> {
+    let mut found = None;
+    for kind in MarkerKind::ALL {
+        for (is_open, arrow) in [(true, ">>>"), (false, "<<<")] {
+            if line.contains(&format!("{arrow} {}", kind.label())) {
+                if found.is_some() {
+                    bail!(
+                        "Conflicting markers on line {} in '{}'",
+                        line_no,
+                        file_display
+                    );
+                }
+                found = Some((kind, is_open));
+            }
+        }
+    }
+    Ok(found)
+}
+
+fn apply_markers(
+    content: &str,
+    rel_path: &Path,
+    include_rust: bool,
+    mode: MarkerMode,
+) -> Result<String> {
     let mut stack: Vec<MarkerKind> = Vec::new();
     let mut output = String::with_capacity(content.len());
     let file_display = normalized_slash_path(rel_path);
 
     for (idx, line) in content.split_inclusive('\n').enumerate() {
         let line_no = idx + 1;
-        let has_open_tpl = line.contains(">>> template-only");
-        let has_close_tpl = line.contains("<<< template-only");
-        let has_open_rust = line.contains(">>> rust");
-        let has_close_rust = line.contains("<<< rust");
 
-        let marker_hits = usize::from(has_open_tpl)
-            + usize::from(has_close_tpl)
-            + usize::from(has_open_rust)
-            + usize::from(has_close_rust);
-
-        if marker_hits > 1 {
-            bail!(
-                "Conflicting markers on line {} in '{}'",
-                line_no,
-                file_display
-            );
-        }
-
-        if has_open_tpl {
-            stack.push(MarkerKind::TemplateOnly);
-            continue;
-        }
-        if has_close_tpl {
-            match stack.pop() {
-                Some(MarkerKind::TemplateOnly) => continue,
+        match find_marker(line, line_no, &file_display)? {
+            Some((kind, true)) => {
+                stack.push(kind);
+                continue;
+            }
+            Some((kind, false)) => match stack.pop() {
+                Some(open) if open == kind => {
+                    // Keep extracted regions apart, as they were in the file.
+                    if kind == MarkerKind::PackageMetadata
+                        && mode == MarkerMode::PackageMetadata
+                        && !output.is_empty()
+                        && !output.ends_with("\n\n")
+                    {
+                        output.push('\n');
+                    }
+                    continue;
+                }
                 Some(other) => bail!(
-                    "Unbalanced '<<< template-only' marker at {}:{} (expected '<<< {}')",
+                    "Unbalanced '<<< {}' marker at {}:{} (expected '<<< {}')",
+                    kind.label(),
                     file_display,
                     line_no,
                     other.label()
                 ),
                 None => bail!(
-                    "Unbalanced '<<< template-only' marker at {}:{} with no matching '>>> template-only'",
-                    file_display,
-                    line_no
-                ),
-            }
-        }
-        if has_open_rust {
-            stack.push(MarkerKind::Rust);
-            continue;
-        }
-        if has_close_rust {
-            match stack.pop() {
-                Some(MarkerKind::Rust) => continue,
-                Some(other) => bail!(
-                    "Unbalanced '<<< rust' marker at {}:{} (expected '<<< {}')",
+                    "Unbalanced '<<< {}' marker at {}:{} with no matching '>>> {}'",
+                    kind.label(),
                     file_display,
                     line_no,
-                    other.label()
+                    kind.label()
                 ),
-                None => bail!(
-                    "Unbalanced '<<< rust' marker at {}:{} with no matching '>>> rust'",
-                    file_display,
-                    line_no
-                ),
-            }
+            },
+            None => {}
         }
 
         let skip_template = stack.contains(&MarkerKind::TemplateOnly);
         let skip_rust = !include_rust && stack.contains(&MarkerKind::Rust);
-        if !skip_template && !skip_rust {
+        let skip_outside_package =
+            mode == MarkerMode::PackageMetadata && !stack.contains(&MarkerKind::PackageMetadata);
+        if !skip_template && !skip_rust && !skip_outside_package {
             output.push_str(line);
         }
     }
@@ -902,24 +1029,12 @@ fn copy_permissions(_src: &Path, _dst: &Path) -> Result<()> {
 }
 
 fn write_vendored_package_license(src_dir: &Path, dest_dir: &Path) -> Result<()> {
-    let pkg_dir = dest_dir.join("django_lightning");
+    let pkg_dir = dest_dir.join(PACKAGE_DIR);
     if !pkg_dir.is_dir() {
         return Ok(());
     }
-    let root_license = src_dir.join("LICENSE");
-    let license_text = if root_license.is_file() {
-        fs::read_to_string(&root_license).with_context(|| {
-            format!(
-                "Failed to read template LICENSE at '{}'",
-                root_license.display()
-            )
-        })?
-    } else {
-        FALLBACK_MIT_LICENSE.to_string()
-    };
-
     let target = pkg_dir.join("LICENSE");
-    fs::write(&target, license_text)
+    fs::write(&target, template_license(src_dir)?)
         .with_context(|| format!("Failed to write '{}'", target.display()))?;
     Ok(())
 }
@@ -931,10 +1046,7 @@ fn scaffold_from_dir(
     include_ci: bool,
     include_rust: bool,
 ) -> Result<()> {
-    let files = enumerate_source_files(src_dir, dest_dir)?;
-    let mut created_dirs: HashSet<PathBuf> = HashSet::new();
-
-    for rel_path in files {
+    for rel_path in enumerate_source_files(src_dir, dest_dir)? {
         if !should_copy(&rel_path, include_ci, include_rust) {
             continue;
         }
@@ -942,9 +1054,7 @@ fn scaffold_from_dir(
             bail!("Refusing unsafe relative path '{}'", rel_path.display());
         }
 
-        let src_file = src_dir.join(&rel_path);
         let dest_file = dest_dir.join(&rel_path);
-
         if !dest_file.starts_with(dest_dir) {
             bail!(
                 "Refusing to write outside destination directory: '{}'",
@@ -952,30 +1062,9 @@ fn scaffold_from_dir(
             );
         }
 
-        if let Some(parent) = dest_file.parent()
-            && !created_dirs.contains(parent)
-        {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create directory '{}'", parent.display()))?;
-            created_dirs.insert(parent.to_path_buf());
-        }
-
-        let raw_bytes = fs::read(&src_file)
-            .with_context(|| format!("Failed to read '{}'", src_file.display()))?;
-
-        match String::from_utf8(raw_bytes) {
-            Ok(raw_text) => {
-                let transformed = transform_text_file(&rel_path, &raw_text, names, include_rust)?;
-                fs::write(&dest_file, transformed)
-                    .with_context(|| format!("Failed to write '{}'", dest_file.display()))?;
-            }
-            Err(non_utf8) => {
-                fs::write(&dest_file, non_utf8.into_bytes())
-                    .with_context(|| format!("Failed to write binary '{}'", dest_file.display()))?;
-            }
-        }
-
-        copy_permissions(&src_file, &dest_file)?;
+        copy_template_file(&src_dir.join(&rel_path), &dest_file, |text| {
+            transform_text_file(&rel_path, text, names, include_rust)
+        })?;
     }
 
     write_vendored_package_license(src_dir, dest_dir)?;
@@ -1181,11 +1270,315 @@ fn run_generator(args: ScaffoldArgs) -> Result<()> {
     Ok(())
 }
 
+/// Copy one template file, passing text through `transform` and binary data
+/// through unchanged.
+fn copy_template_file(
+    src_file: &Path,
+    dest_file: &Path,
+    transform: impl FnOnce(&str) -> Result<String>,
+) -> Result<()> {
+    if let Some(parent) = dest_file.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create directory '{}'", parent.display()))?;
+    }
+
+    let raw_bytes =
+        fs::read(src_file).with_context(|| format!("Failed to read '{}'", src_file.display()))?;
+    match String::from_utf8(raw_bytes) {
+        Ok(raw_text) => fs::write(dest_file, transform(&raw_text)?)
+            .with_context(|| format!("Failed to write '{}'", dest_file.display()))?,
+        Err(non_utf8) => fs::write(dest_file, non_utf8.into_bytes())
+            .with_context(|| format!("Failed to write binary '{}'", dest_file.display()))?,
+    }
+
+    copy_permissions(src_file, dest_file)
+}
+
+fn template_license(src_dir: &Path) -> Result<String> {
+    let root_license = src_dir.join("LICENSE");
+    if root_license.is_file() {
+        return fs::read_to_string(&root_license).with_context(|| {
+            format!(
+                "Failed to read template LICENSE at '{}'",
+                root_license.display()
+            )
+        });
+    }
+    Ok(FALLBACK_MIT_LICENSE.to_string())
+}
+
+fn package_version(metadata: &str) -> Option<&str> {
+    metadata.lines().find_map(|line| {
+        line.trim()
+            .strip_prefix("version = \"")
+            .and_then(|rest| rest.strip_suffix('"'))
+    })
+}
+
+fn vendored_readme(version: &str, include_rust: bool) -> String {
+    let engine = if include_rust {
+        "Installing it compiles the Rust query engine in `rust_core/`, which needs a\n\
+         Rust toolchain (https://rustup.rs) on the machine or image that builds your\n\
+         project. The compiled extension is `django_lightning._native`.\n"
+    } else {
+        "This copy has no Rust sources, so the native query helpers serve through the\n\
+         Django ORM. To add the Rust engine, run `create-django-bolt adopt --force`\n\
+         without `--no-rust` and reinstall.\n"
+    };
+    format!(
+        "# django-lightning {version} (vendored)\n\
+         \n\
+         This directory was placed here by `create-django-bolt adopt`. It is a copy of\n\
+         the `django_lightning` package that your project installs from this path, so\n\
+         it is versioned and built together with your code.\n\
+         \n\
+         {engine}\
+         \n\
+         Do not edit these files by hand: an update replaces the whole directory.\n\
+         \n\
+         ## Updating\n\
+         \n\
+         ```bash\n\
+         create-django-bolt adopt --force\n\
+         ```\n\
+         \n\
+         Then reinstall the path dependency with your package manager and run\n\
+         `python manage.py migrate`.\n\
+         \n\
+         Guide: {GUIDE_URL}\n"
+    )
+}
+
+/// Write a self-contained, installable copy of the package into `staging`.
+/// Returns the package version.
+fn vendor_package(src_dir: &Path, staging: &Path, include_rust: bool) -> Result<String> {
+    let mut package_files = 0usize;
+    let mut rust_files = 0usize;
+
+    for rel_path in enumerate_source_files(src_dir, staging)? {
+        let slash = normalized_slash_path(&rel_path);
+        let is_package = slash.starts_with(&format!("{PACKAGE_DIR}/"));
+        let is_rust = slash.starts_with(&format!("{RUST_DIR}/"));
+        if !is_package && !(include_rust && is_rust) {
+            continue;
+        }
+        if !is_safe_relative_path(&rel_path) {
+            bail!("Refusing unsafe relative path '{}'", rel_path.display());
+        }
+
+        copy_template_file(&src_dir.join(&rel_path), &staging.join(&rel_path), |text| {
+            strip_markers(text, &rel_path, include_rust)
+        })?;
+        if is_package {
+            package_files += 1;
+        } else {
+            rust_files += 1;
+        }
+    }
+
+    if package_files == 0 {
+        bail!(
+            "The template at '{}' does not contain a '{}' package.",
+            src_dir.display(),
+            PACKAGE_DIR
+        );
+    }
+    if include_rust && rust_files == 0 {
+        bail!(
+            "The template at '{}' has no '{}' sources. Pass --no-rust to adopt without the Rust engine.",
+            src_dir.display(),
+            RUST_DIR
+        );
+    }
+
+    let pyproject_path = src_dir.join("pyproject.toml");
+    let pyproject = fs::read_to_string(&pyproject_path)
+        .with_context(|| format!("Failed to read '{}'", pyproject_path.display()))?;
+    let mut metadata =
+        extract_package_metadata(&pyproject, Path::new("pyproject.toml"), include_rust)?;
+    if metadata.is_empty() {
+        bail!(
+            "The template's pyproject.toml has no '>>> package-metadata' section. Use a template at the same version as this binary, or update create-django-bolt."
+        );
+    }
+    let version = package_version(&metadata)
+        .context("The template's package metadata does not state a version.")?
+        .to_string();
+    if !include_rust {
+        metadata.push('\n');
+        metadata.push_str(PURE_PYTHON_BUILD_SYSTEM);
+    }
+
+    let write = |name: &str, content: String| -> Result<()> {
+        let target = staging.join(name);
+        fs::write(&target, content)
+            .with_context(|| format!("Failed to write '{}'", target.display()))
+    };
+    write("pyproject.toml", metadata)?;
+    write("README.md", vendored_readme(&version, include_rust))?;
+    write("LICENSE", template_license(src_dir)?)?;
+
+    Ok(version)
+}
+
+fn run_adopt(args: AdoptArgs) -> Result<()> {
+    println!("{}", "⚡ create-django-bolt adopt".bold().cyan());
+    println!(
+        "{}",
+        "   Add django-lightning to an existing Django project\n".dimmed()
+    );
+
+    let project_dir = args.project;
+    if !project_dir.join("manage.py").is_file() {
+        bail!(
+            "No manage.py in '{}'. Run this from the root of an existing Django project (or pass its path), or use 'create-django-bolt new <name>' to start a new one.",
+            project_dir.display()
+        );
+    }
+    if project_dir.join(PACKAGE_DIR).exists() {
+        bail!(
+            "'{}' already has a top-level '{}' directory, which is how projects created with 'create-django-bolt new' carry the package. A second copy would be shadowed by it.",
+            project_dir.display(),
+            PACKAGE_DIR
+        );
+    }
+    if !is_safe_relative_path(&args.dest) {
+        bail!(
+            "--dest must be a relative path inside the project (got '{}').",
+            args.dest.display()
+        );
+    }
+
+    let dest_dir = project_dir.join(&args.dest);
+    let replacing = !is_dir_empty(&dest_dir)?;
+    if replacing && !args.force {
+        bail!(
+            "'{}' already exists. Pass --force to replace it with the current version.",
+            dest_dir.display()
+        );
+    }
+
+    let is_interactive =
+        !args.yes && std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+    let include_rust = if args.no_rust {
+        false
+    } else if is_interactive {
+        Confirm::new()
+            .with_prompt("Include the Rust query engine? (needs a Rust toolchain to install)")
+            .default(true)
+            .interact_opt()?
+            .unwrap_or(true)
+    } else {
+        true
+    };
+
+    // Unlike `new`, never treat the working directory as the template: it is the
+    // user's own project.
+    let source = match args.template.as_deref() {
+        Some(spec) => resolve_template_source(Some(spec), &project_dir)?,
+        None => TemplateSource::Cloned(clone_repo_to_temp(REPO_URL)?),
+    };
+
+    // Build the copy beside its final location and move it into place, so a
+    // failure never leaves a half-written package or removes a working one.
+    let parent = dest_dir
+        .parent()
+        .context("--dest has no parent directory")?
+        .to_path_buf();
+    let dest_name = dest_dir
+        .file_name()
+        .context("--dest has no final path component")?
+        .to_string_lossy()
+        .into_owned();
+    fs::create_dir_all(&parent)
+        .with_context(|| format!("Failed to create directory '{}'", parent.display()))?;
+    let staging = parent.join(format!(".{dest_name}.adopt-{}", std::process::id()));
+    if staging.exists() {
+        fs::remove_dir_all(&staging)
+            .with_context(|| format!("Failed to clear '{}'", staging.display()))?;
+    }
+    fs::create_dir(&staging)
+        .with_context(|| format!("Failed to create '{}'", staging.display()))?;
+
+    let version = match vendor_package(source.path(), &staging, include_rust) {
+        Ok(version) => version,
+        Err(err) => {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(err);
+        }
+    };
+    drop(source);
+
+    if dest_dir.exists() {
+        fs::remove_dir_all(&dest_dir)
+            .with_context(|| format!("Failed to replace '{}'", dest_dir.display()))?;
+    }
+    fs::rename(&staging, &dest_dir)
+        .with_context(|| format!("Failed to move the package into '{}'", dest_dir.display()))?;
+
+    let package_path = format!("./{}", normalized_slash_path(&args.dest));
+    println!(
+        "  {}",
+        format!(
+            "✓ {} django-lightning {} in {}",
+            if replacing { "Updated" } else { "Added" },
+            version,
+            package_path
+        )
+        .green()
+    );
+    if include_rust {
+        println!(
+            "  {}",
+            "✓ Included the Rust query engine (rust_core)".green()
+        );
+    } else {
+        println!(
+            "  {}",
+            "ℹ Rust engine left out; native helpers serve through the ORM".dimmed()
+        );
+    }
+
+    let manager = PackageManager::detect(&project_dir);
+    let python = manager.python();
+    println!("\nNext steps:");
+    if include_rust {
+        println!(
+            "  1. {}   {}",
+            manager.install_command(&package_path).bold(),
+            "(compiles the Rust engine; needs a Rust toolchain)".dimmed()
+        );
+    } else {
+        println!("  1. {}", manager.install_command(&package_path).bold());
+    }
+    if manager == PackageManager::Pip {
+        println!(
+            "     {}",
+            format!("and add '{package_path}' to your requirements file").dimmed()
+        );
+    }
+    println!("  2. Add \"django_bolt\" and \"django_lightning\" to INSTALLED_APPS");
+    println!("  3. {python} manage.py migrate");
+    println!(
+        "  4. {python} manage.py lightning_doctor   {}",
+        "(readiness report)".dimmed()
+    );
+    println!(
+        "  5. {python} manage.py lightning_init     {}",
+        "(writes api.py in front of your URLconf)".dimmed()
+    );
+    println!("  6. {python} manage.py runbolt --dev");
+    println!("\n{}", format!("Guide: {GUIDE_URL}").dimmed());
+
+    Ok(())
+}
+
 fn main() -> Result<()> {
     let cli = Cli::parse();
 
     match cli.command {
         Some(Commands::New(args)) => run_generator(args),
+        Some(Commands::Adopt(args)) => run_adopt(args),
         None => run_generator(cli.args),
     }
 }
@@ -1278,6 +1671,71 @@ keep-2
     }
 
     #[test]
+    fn package_metadata_markers_are_transparent_to_projects_and_select_for_adopt() {
+        let input = "\
+# >>> package-metadata
+[project]
+version = \"2.3.4\"
+# <<< package-metadata
+starter = []
+# >>> package-metadata
+# >>> rust
+[build-system]
+# <<< rust
+# >>> template-only
+release-only
+# <<< template-only
+# <<< package-metadata
+[tool.pytest]
+";
+        let path = Path::new("pyproject.toml");
+
+        // A new project keeps everything except template-only content.
+        assert_eq!(
+            strip_markers(input, path, true).unwrap(),
+            "[project]\nversion = \"2.3.4\"\nstarter = []\n[build-system]\n[tool.pytest]\n"
+        );
+
+        // Adoption takes only the marked regions, still honouring the other markers.
+        let with_rust = extract_package_metadata(input, path, true).unwrap();
+        assert_eq!(
+            with_rust,
+            "[project]\nversion = \"2.3.4\"\n\n[build-system]\n"
+        );
+        let no_rust = extract_package_metadata(input, path, false).unwrap();
+        assert_eq!(no_rust, "[project]\nversion = \"2.3.4\"\n");
+
+        assert_eq!(package_version(&with_rust), Some("2.3.4"));
+        assert_eq!(
+            extract_package_metadata("[project]\n", path, true).unwrap(),
+            ""
+        );
+    }
+
+    #[test]
+    fn package_manager_is_detected_from_project_files() {
+        let dir = TempDir::new("create-django-bolt-test-pm").unwrap();
+        assert_eq!(PackageManager::detect(dir.path()), PackageManager::Pip);
+
+        fs::write(dir.path().join("Pipfile"), "").unwrap();
+        assert_eq!(PackageManager::detect(dir.path()), PackageManager::Pipenv);
+
+        fs::write(
+            dir.path().join("pyproject.toml"),
+            "[tool.poetry]\nname = \"x\"\n",
+        )
+        .unwrap();
+        assert_eq!(PackageManager::detect(dir.path()), PackageManager::Poetry);
+
+        fs::write(dir.path().join("uv.lock"), "").unwrap();
+        assert_eq!(PackageManager::detect(dir.path()), PackageManager::Uv);
+        assert_eq!(
+            PackageManager::Uv.install_command("./vendor/django-lightning"),
+            "uv add ./vendor/django-lightning"
+        );
+    }
+
+    #[test]
     fn marker_stripping_errors_on_unbalanced_markers_with_filename() {
         let unclosed = "line1\n# >>> rust\nline2\n";
         let err = strip_markers(unclosed, Path::new("Dockerfile"), false).unwrap_err();
@@ -1304,7 +1762,6 @@ src = \"https://github.com/bmartel/django-lightning.git\"
 raw = \"https://raw.githubusercontent.com/bmartel/django-lightning/main/scripts/install-cli.sh\"
 image = \"ghcr.io/bmartel/django-lightning:1.4.1\"
 mcp = \"django-lightning-mcp\"
-uv add \"django-lightning @ git+https://github.com/bmartel/django-lightning\"
 ";
         let out = replace_project_identity(sample, &names);
         assert!(out.contains("name = \"acme-api\""));
@@ -1318,7 +1775,6 @@ uv add \"django-lightning @ git+https://github.com/bmartel/django-lightning\"
         assert!(out.contains("image = \"ghcr.io/your-org/acme-api:1.4.1\""));
         assert!(!out.contains("ghcr.io/bmartel"));
         assert!(out.contains("mcp = \"acme-api-mcp\""));
-        assert!(out.contains("django-lightning @ git+https://github.com/bmartel/django-lightning"));
     }
 
     #[test]

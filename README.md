@@ -21,12 +21,12 @@ async def orders(request, status: str = "open"):
 
 The repository contains two things:
 
-- **`django_lightning/`**: an installable Django app (the query engine, health
-  checks, typed settings, async data migrations, caching, query-plan assertions,
-  adoption tooling). Add it to any Django 6.1 project.
+- **`django_lightning/`**: a Django app (the query engine, health checks, typed
+  settings, async data migrations, caching, query-plan assertions, adoption
+  tooling). `create-django-bolt adopt` adds it to any Django 6.1 project.
 - **A starter project** (`app/`, `config/`, deployment files) that uses it, with
   authentication, multi-tenancy, background workers, Docker, Kubernetes and Fly.io
-  configuration. Scaffold a new project from it with the `create-django-bolt` CLI.
+  configuration. `create-django-bolt new` scaffolds a project from it.
 
 ## Contents
 
@@ -104,10 +104,47 @@ figure for your application. An endpoint with no database work says little about
 one with three queries; measure your own endpoints before and after porting.
 
 <!-- >>> template-only -->
-## Adopt it in an existing Django project
+## Install
+
+Everything starts from one binary, `create-django-bolt`. It creates new projects
+and adds django-lightning to existing ones.
 
 ```bash
-uv add django-bolt "django-lightning @ git+https://github.com/bmartel/django-lightning"
+# Verifies the download against the checksums published with each release
+curl --proto '=https' --tlsv1.2 -fsSL \
+  https://raw.githubusercontent.com/bmartel/django-lightning/main/scripts/install-cli.sh | sh
+```
+
+Or, with a Rust toolchain: `cargo install create-django-bolt`.
+
+## Start a new project
+
+```bash
+create-django-bolt new my-api
+cd my-api
+cp .env.example .env
+uv sync
+uv run manage.py migrate
+uv run manage.py runbolt --dev
+```
+
+`--no-rust` scaffolds without the Rust workspace; the project then runs entirely
+on the ORM code paths and needs no Rust toolchain.
+
+## Add it to an existing Django project
+
+From the directory that contains `manage.py`:
+
+```bash
+create-django-bolt adopt
+```
+
+This places a self-contained copy of the `django_lightning` package, with its
+Rust query engine, in `vendor/django-lightning/`. Nothing else in the project is
+touched. Install it as a local dependency and switch it on:
+
+```bash
+uv add ./vendor/django-lightning    # or: pip install / poetry add / pipenv install
 ```
 
 ```python
@@ -121,6 +158,11 @@ python manage.py lightning_init     # writes api.py: django-bolt in front of you
 python manage.py runbolt --dev
 ```
 
+Installing compiles the Rust engine, so the machine or image that builds your
+project needs a Rust toolchain. `create-django-bolt adopt --no-rust` leaves the
+engine out: the same helpers then serve through the ORM. To move to a newer
+version later, run `create-django-bolt adopt --force` and reinstall.
+
 After `lightning_init`, every existing view, Django REST Framework endpoint and
 the admin is served unchanged through `api.mount_django("/")`. From there, port
 endpoints individually: `native_json_response(queryset)` for reads,
@@ -129,24 +171,6 @@ model.
 
 The full procedure, the DRF mapping table, connection sizing and the testing
 notes are in **[docs/MIGRATING.md](docs/MIGRATING.md)**.
-
-## Start a new project
-
-```bash
-# Install the scaffolding CLI (verifies the download against published checksums)
-curl --proto '=https' --tlsv1.2 -fsSL \
-  https://raw.githubusercontent.com/bmartel/django-lightning/main/scripts/install-cli.sh | sh
-
-create-django-bolt new my-api
-cd my-api
-cp .env.example .env
-uv sync
-uv run manage.py migrate
-uv run manage.py runbolt --dev
-```
-
-`--no-rust` scaffolds without the Rust workspace; the project then runs entirely
-on the ORM code paths and needs no Rust toolchain.
 
 <!-- <<< template-only -->
 ## Run it locally
@@ -407,8 +431,9 @@ readiness `/health/ready`.
   the ORM fallback.
 - Views served through `mount_django` run at Django's normal speed; the gain
   comes from porting endpoints.
-- The package is not on a package index yet. Install from the repository or from
-  release wheels.
+- There is no prebuilt package: projects carry the `django_lightning` source and
+  compile the Rust engine when they install, which needs a Rust toolchain (or use
+  `--no-rust`).
 
 ## License
 

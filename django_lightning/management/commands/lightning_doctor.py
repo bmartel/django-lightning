@@ -143,7 +143,9 @@ class Command(BaseCommand):
                     WARN,
                     "native",
                     "The native engine is not built; native helpers run through the ORM.",
-                    "Install a wheel that ships it, or run `maturin develop --release`.",
+                    "It is compiled from the Rust sources when the package is installed, "
+                    "which needs a Rust toolchain. Projects set up with `--no-rust` do not "
+                    "include those sources.",
                 )
             )
 
