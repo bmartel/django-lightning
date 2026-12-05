@@ -4,7 +4,7 @@
 # ==============================================================================
 # Stage 1: Builder (dependency resolution + optional Rust native extension)
 # ==============================================================================
-FROM python:3.15.1-slim-trixie@sha256:533b0b2f9b5d46fd097091cf826f27902f1d6c3bca714b6dc74551356aa97a51 AS builder
+FROM python:3.15.2-slim-trixie@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS builder
 
 COPY --from=ghcr.io/astral-sh/uv:0.13.9@sha256:d3b601f0c7b118bc1753febf7c41cc80981df678445e0254284eecf84db79a7d /uv /uvx /bin/
 
@@ -78,7 +78,7 @@ CMD ["uv", "run", "--no-sync", "manage.py", "runbolt", "--host", "0.0.0.0", "--p
 # Minimal, read-only-capable non-root image without uv, build tools, tests or the
 # Rust workspace sources.
 # ==============================================================================
-FROM python:3.15.1-slim-trixie@sha256:533b0b2f9b5d46fd097091cf826f27902f1d6c3bca714b6dc74551356aa97a51 AS runner
+FROM python:3.15.2-slim-trixie@sha256:08a4c22c92b79ec821a7ad49768480039ee5b7accac3955228e75366e30abc8e AS runner
 
 ARG APP_VERSION=dev
 ARG VCS_REF=unknown
