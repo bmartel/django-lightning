@@ -16,6 +16,7 @@ ryu.workspace = true
 base64.workspace = true
 
 [dev-dependencies]
+serde_json = { workspace = true, features = ["raw_value"] }
 tokio = { workspace = true, features = ["macros"] }
 tempfile = "3"
 

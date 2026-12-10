@@ -26,7 +26,7 @@ sqlx = { version = "0.9.1", default-features = false, features = [
     "sqlite",
 ] }
 serde = { version = "1.0", features = ["derive"] }
-serde_json = "1.0"
+serde_json = "1.0.157"
 itoa = "1.0"
 ryu = "1.0"
 base64 = "0.23"
