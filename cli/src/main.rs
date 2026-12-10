@@ -106,6 +106,8 @@ const TEMPLATE_ONLY_PATHS: &[&str] = &[
     "scripts/sync-lock-versions.py",
 ];
 
+const TEMPLATE_ONLY_DIRS: &[&str] = &["examples", "docs/images"];
+
 const FALLBACK_MIT_LICENSE: &str = "\
 MIT License
 
@@ -701,6 +703,13 @@ fn should_copy(rel_path: &Path, include_ci: bool, include_rust: bool) -> bool {
     }
 
     if TEMPLATE_ONLY_PATHS.contains(&slash.as_str()) {
+        return false;
+    }
+
+    if TEMPLATE_ONLY_DIRS
+        .iter()
+        .any(|dir| slash == *dir || slash.starts_with(&format!("{dir}/")))
+    {
         return false;
     }
 

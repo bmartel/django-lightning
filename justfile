@@ -55,6 +55,12 @@ bench-all *args:
 adoption-smoke:
     cargo build --locked --manifest-path cli/Cargo.toml
     ./scripts/adoption-smoke.sh cli/target/debug/create-django-bolt
+
+# Run the standalone Lightning Admin demo project (seeds on first run)
+demo-admin:
+    uv run examples/admin_demo/manage.py migrate
+    uv run examples/admin_demo/manage.py seed_demo
+    uv run examples/admin_demo/manage.py runbolt --dev
 # <<< template-only
 
 # Download, verify and vendor the pinned Alacris builds used by Lightning Admin

@@ -228,7 +228,7 @@ ul { padding: 0; list-style: none; }
 .la-dash-app h2 a { color: inherit; text-decoration: none; border-radius: 4px; }
 .la-dash-app h2 a:hover { color: var(--ui-color-primary); }
 
-.la-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(208px, 100%), 1fr)); gap: 12px; }
+.la-tiles { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(248px, 100%), 1fr)); gap: 12px; }
 .la-tile { min-inline-size: 0; }
 .la-tile ui-card { display: block; --ui-card-padding: 0px; }
 .la-tile ui-card::part(body) { display: flex; align-items: center; }
@@ -239,7 +239,7 @@ ul { padding: 0; list-style: none; }
 }
 .la-tile-link:hover { background: var(--la-state-hover); }
 .la-tile-link:focus-visible { outline: var(--la-focus); outline-offset: -2px; border-radius: var(--ui-radius-md); }
-.la-tile-label { flex: 1 1 auto; min-inline-size: 0; font: var(--ui-type-body-lg); overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow-wrap: anywhere; }
+.la-tile-label { flex: 1 1 auto; min-inline-size: 0; font: var(--ui-type-body-lg); overflow: hidden; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow-wrap: break-word; }
 .la-tile-value { flex: none; font: var(--ui-type-label-lg); color: var(--ui-color-on-surface-variant); font-variant-numeric: tabular-nums; }
 .la-tile-add { flex: none; margin-inline: -8px 8px; }
 /* Cards sit on the pane's own colour, so marks and gaps read against one surface. */

@@ -43,6 +43,8 @@ fn create_git_fixture(root: &Path) {
     fs::create_dir_all(root.join(".github/workflows")).unwrap();
     fs::create_dir_all(root.join("cli/src")).unwrap();
     fs::create_dir_all(root.join("scripts")).unwrap();
+    fs::create_dir_all(root.join("examples/admin_demo")).unwrap();
+    fs::create_dir_all(root.join("docs/images/admin")).unwrap();
 
     fs::write(
         root.join("LICENSE"),
@@ -54,6 +56,8 @@ fn create_git_fixture(root: &Path) {
     fs::write(root.join("cli/src/main.rs"), "fn main() {}\n").unwrap();
     fs::write(root.join("scripts/install-cli.sh"), "#!/bin/sh\n").unwrap();
     fs::write(root.join("scripts/install-cli.ps1"), "# ps1\n").unwrap();
+    fs::write(root.join("examples/admin_demo/manage.py"), "# demo\n").unwrap();
+    fs::write(root.join("docs/images/admin/dashboard.png"), "png").unwrap();
     fs::write(root.join("manage.py"), "#!/usr/bin/env python\n").unwrap();
     fs::write(
         root.join(".env.example"),
@@ -191,6 +195,8 @@ fn integration_scaffolds_with_rust_and_excludes_untracked_and_template_only() {
     assert!(!dest.join("LICENSE").exists());
     assert!(!dest.join(".github/workflows/release.yml").exists());
     assert!(!dest.join(".github/workflows/semantic-release.yml").exists());
+    assert!(!dest.join("examples").exists());
+    assert!(!dest.join("docs/images").exists());
 
     // Expected files exist and are transformed properly.
     assert!(dest.join(".git").is_dir());

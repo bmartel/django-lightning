@@ -285,6 +285,21 @@ urlpatterns = [
 ]
 ```
 
+<!-- >>> template-only -->
+![Lightning Admin home dashboard with pinned ECharts, 30-day activity, model counts, and recent actions](docs/images/admin/dashboard.png)
+
+| Dark theme | Changelist & Insights charts |
+| :--: | :--: |
+| ![Lightning Admin dark theme](docs/images/admin/dashboard-dark.png) | ![Changelist with filter chips, date hierarchy, and live Insights charts](docs/images/admin/changelist-insights.png) |
+| **Change form & outline** | **Pickers, collapsed fieldsets & inlines** |
+| ![Change form with two-track fieldsets, relation lookup, and On this page outline](docs/images/admin/changeform.png) | ![Date and time pickers, collapsed fieldset, and inline formsets](docs/images/admin/changeform-inlines.png) |
+| **Inline list editing (`list_editable`)** | **Global search (`/` or `⌘K`)** |
+| ![Products changelist with inline list_editable inputs and switches](docs/images/admin/products-editable.png) | ![Global search grouping results across models](docs/images/admin/global-search.png) |
+
+Try the live showcase project locally with `just demo-admin` (see
+**[examples/admin_demo/README.md](examples/admin_demo/README.md)**).
+
+<!-- <<< template-only -->
 - **Same admin underneath.** Each request runs the `ModelAdmin` view the stock
   admin would have run, so `get_queryset`, `has_*_permission`, `save_model` and
   form validation apply unchanged. URL names (`admin:app_model_change`) keep
