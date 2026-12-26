@@ -26,7 +26,7 @@ classifiers = [
 # Django project needs to adopt the fast path.
 dependencies = [
     "django>=6.1.4",
-    "django-bolt>=0.13.0",
+    "django-bolt>=0.14.0",
     "msgspec>=0.23.0",
 ]
 
@@ -34,18 +34,18 @@ dependencies = [
 # Background job workers and async data migrations enqueued through SAQ.
 worker = [
     "saq>=0.26.5",
-    "redis>=8.2.0",
+    "redis>=8.2.1",
 ]
 # Developer-only MCP server (schema introspection, EXPLAIN, latency metrics).
 mcp = [
-    "bolt-mcp>=0.2.3",
+    "bolt-mcp>=0.3.0",
 ]
 # <<< package-metadata
 # Everything the bundled starter project (`app/`, `config/`) imports.
 starter = [
     "django-lightning[worker,mcp]",
     "psycopg[binary,pool]>=3.3.9",
-    "dj-database-url>=3.1.2",
+    "dj-database-url>=3.2.0",
     "django-cors-headers>=4.9.0",
     "argon2-cffi>=25.1.0",
     # Imported directly by app/auth.py to issue tokens (django-bolt verifies them).
@@ -60,21 +60,21 @@ bench = [
 dev = [
     "django-lightning[starter]",
     # >>> rust
-    "maturin>=1.16.0",
+    "maturin>=1.17.0",
     # <<< rust
-    "mypy>=2.4.1",
-    "django-stubs>=6.1.2",
+    "mypy>=2.5.0",
+    "django-stubs>=6.1.3",
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
     "pytest-django>=4.14.0",
     "httpx>=0.29.0",
-    "ruff>=0.17.6",
+    "ruff>=0.17.8",
 ]
 
 # >>> package-metadata
 # >>> rust
 [build-system]
-requires = ["maturin>=1.16,<2"]
+requires = ["maturin>=1.17.0,<2"]
 build-backend = "maturin"
 
 # Mixed Rust/Python build: the pure-Python `django_lightning` package plus the
